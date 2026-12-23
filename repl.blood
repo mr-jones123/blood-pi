@@ -180,7 +180,7 @@ priv fn Repl.answer(mut r: Repl, prompt: str) -> str needs { Llm, std.sys.Proces
         let m = Llm.complete(req, { _d => true })?
         JsonReply { ok: true, text: m.text }
     } catch {
-        e => JsonReply { ok: false, error: "sub-call failed" },
+        e => JsonReply { ok: false, error: llm_error_text(e) },
     }
     r.send(std.json.encode(reply))?
     ""
@@ -243,7 +243,7 @@ pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool): To
         let out = local_call(call, root)?
         if context_repl && out.text.len() > BLOB_THRESHOLD {
             let handle = repl.with { mut r =>
-                try { r.define_blob(out.text)? } catch { e => out.text.clone() }
+                try { r.define_blob(out.text)? } catch { e => "repl failed: ${e.detail}" }
             }
             return ToolOutcome { text: handle, ok: out.ok }
         }
