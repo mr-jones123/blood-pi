@@ -21,12 +21,249 @@ pub service Tools {
 /// The tool menu sent with every request: names, descriptions, JSON Schema texts.
 pub fn tool_specs() -> Vec<ToolSpec> {
     let specs: Vec<ToolSpec> = []
+    specs.push(ToolSpec {
+        name: "read",
+        description: "Read a UTF-8 text file. Returns its contents, clipped to a budget.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory"}},"required":["path"]}"#,
+    })
+    specs.push(ToolSpec {
+        name: "write",
+        description: "Write a text file, creating or replacing it.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string","description":"Full new contents"}},"required":["path","text"]}"#,
+    })
+    specs.push(ToolSpec {
+        name: "edit",
+        description: "Replace every occurrence of old with new in a text file.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#,
+    })
+    specs.push(ToolSpec {
+        name: "bash",
+        description: "Run a shell command with bash -c in the working directory. Returns exit status, stdout and stderr.",
+        parameters: r#"{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"Kill the child after this many milliseconds"}},"required":["command"]}"#,
+    })
+    specs.push(ToolSpec {
+        name: "grep",
+        description: "Search files under the working directory for a regular expression. Returns path:line: text.",
+        parameters: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory to search, relative to the working directory"}},"required":["pattern"]}"#,
+    })
+    specs.push(ToolSpec {
+        name: "find",
+        description: "List files under the working directory whose relative path contains a substring.",
+        parameters: r#"{"type":"object","properties":{"contains":{"type":"string","description":"Substring the relative path must contain; empty lists all"}}}"#,
+    })
     specs
 }
 
-/// Answers tool calls from the local machine. The six tools live here.
+@derive(std.Json)
+priv struct ReadArgs {
+    path: str
+}
+
+@derive(std.Json)
+priv struct WriteArgs {
+    path: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct EditArgs {
+    path: str
+    old: str
+    new: str
+}
+
+@derive(std.Json)
+priv struct BashArgs {
+    command: str
+    timeout_ms: u64 = 30000
+}
+
+@derive(std.Json)
+priv struct GrepArgs {
+    pattern: str
+    path: str = ""
+}
+
+@derive(std.Json)
+priv struct FindArgs {
+    contains: str = ""
+}
+
+priv const MAX_OUT: u64 = 6000
+
+priv fn ok_text(msg: str) -> ToolOutcome {
+    ToolOutcome { text: msg.clone(), ok: true }
+}
+
+priv fn fail_text(msg: str) -> ToolOutcome {
+    ToolOutcome { text: msg.clone(), ok: false }
+}
+
+/// `s` clipped to `max` bytes on a character boundary.
+priv fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let b = s.floor_char_boundary(max)
+    let out = s[0..b].clone()
+    out.push("\n... (truncated)")
+    out
+}
+
+/// `path` taken from `root` unless it is already absolute.
+priv fn at(root: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(root, path.clone()) }
+}
+
+priv fn exit_text(s: std.sys.Exit) -> str {
+    match s {
+        .Code { code } => "code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown",
+    }
+}
+
+/// Every regular file under `root/rel`, relative to `root`, skipping build and store directories.
+priv fn list_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = at(root, rel)
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let child = if rel.len() == 0 { e.name.clone() } else { std.path.join(rel, e.name.clone()) }
+        match e.kind {
+            .Dir => {
+                if e.name == ".git" || e.name == ".blood" || e.name == "node_modules" || e.name == "target" {
+                    continue
+                }
+                list_files(root, child, mut out)
+            }
+            .File => out.push(child),
+            _ => (),
+        }
+    }
+}
+
+priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    let full = at(root, a.path.clone())
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
+        std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
+    }
+    ok_text(clip(text, MAX_OUT))
+}
+
+priv fn tool_write(a: WriteArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    let full = at(root, a.path.clone())
+    let n = a.text.len()
+    try { std.sys.write_text(full, a.text.clone())? } catch {
+        std.sys.IoError { .. } => return fail_text("could not write ${a.path}"),
+    }
+    ok_text("wrote ${n} bytes to ${a.path}")
+}
+
+priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    let full = at(root, a.path.clone())
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
+        std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
+    }
+    let found = try { std.text.find(text, a.old)? } catch {
+        std.NotFound { .. } => return fail_text("text not found in ${a.path}"),
+    }
+    let replaced = std.text.replace(text, a.old.clone(), a.new.clone())
+    try { std.sys.write_text(full, replaced)? } catch {
+        std.sys.IoError { .. } => return fail_text("could not write ${a.path}"),
+    }
+    ok_text("edited ${a.path} at byte ${found}")
+}
+
+priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process } {
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, a.command.clone())
+    std.sys.in_dir(mut cmd, root.clone())
+    std.sys.timeout(mut cmd, a.timeout_ms * 1_000_000)
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return fail_text("could not start bash"),
+        std.sys.Nonzero { output } => output,
+    }
+    let text = "exit ${exit_text(output.status)}\nstdout:\n${output.stdout}\nstderr:\n${output.stderr}"
+    let good = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    ToolOutcome { text: clip(text, MAX_OUT), ok: good }
+}
+
+priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    let matcher = try {
+        regex.Matcher.compile(a.pattern.clone(), regex.CompileOptions {})?
+    } catch {
+        e => return fail_text("bad pattern ${a.pattern}"),
+    }
+    let files: Vec<str> = []
+    list_files(root, a.path.clone(), mut files)
+    let out = ""
+    let hits: u64 = 0
+    for f in files {
+        if hits >= 100 { break }
+        let full = std.path.join(root, f.clone())
+        let text = std.sys.Fs.read_text(full) ?? ""
+        if text.len() == 0 { continue }
+        let ln: u64 = 0
+        for row in text.lines() {
+            ln += 1
+            if regex.is_match(matcher, row) {
+                out.push("${f}:${ln}: ${row}\n")
+                hits += 1
+                if hits >= 100 { break }
+            }
+        }
+    }
+    if hits == 0 { fail_text("no matches for ${a.pattern}") } else { ok_text(clip(out, MAX_OUT)) }
+}
+
+priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    list_files(root, "", mut files)
+    files.sort()
+    let out = ""
+    let n: u64 = 0
+    for f in files {
+        if a.contains.len() == 0 || f.contains(a.contains) {
+            out.push(f.clone())
+            out.push("\n")
+            n += 1
+            if n >= 200 { break }
+        }
+    }
+    if n == 0 { fail_text("no files found") } else { ok_text(clip(out, MAX_OUT)) }
+}
+
+/// Answers tool calls from the local machine: six tools over `std.sys.Fs` and `std.sys.Process`.
 pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        if call.name == "read" {
+            let a = try { std.json.decode<ReadArgs>(call.args)? } catch { e => return fail_text("read expects {path}") }
+            return tool_read(a, root)
+        }
+        if call.name == "write" {
+            let a = try { std.json.decode<WriteArgs>(call.args)? } catch { e => return fail_text("write expects {path, text}") }
+            return tool_write(a, root)
+        }
+        if call.name == "edit" {
+            let a = try { std.json.decode<EditArgs>(call.args)? } catch { e => return fail_text("edit expects {path, old, new}") }
+            return tool_edit(a, root)
+        }
+        if call.name == "bash" {
+            let a = try { std.json.decode<BashArgs>(call.args)? } catch { e => return fail_text("bash expects {command}") }
+            return tool_bash(a, root)
+        }
+        if call.name == "grep" {
+            let a = try { std.json.decode<GrepArgs>(call.args)? } catch { e => return fail_text("grep expects {pattern}") }
+            return tool_grep(a, root)
+        }
+        if call.name == "find" {
+            let a = try { std.json.decode<FindArgs>(call.args)? } catch { e => return fail_text("find expects {contains}") }
+            return tool_find(a, root)
+        }
         fail ToolError { detail: "unknown tool ${call.name}" }
     }
 }

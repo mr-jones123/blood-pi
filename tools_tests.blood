@@ -1,0 +1,111 @@
+namespace blood_pi
+
+priv fn t_call(name: str, args: str, root: str) -> ToolOutcome needs { Tools } fails { ToolError } {
+    Tools.call(ToolCall { id: "c1", name: name.clone(), args: args.clone() }, root)?
+}
+
+test "write then read round-trips through a tool call" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let w = t_call("write", r#"{"path":"b.txt","text":"hello"}"#, "work")?
+        assert w.ok
+        assert w.text == "wrote 5 bytes to b.txt"
+        let back = t_call("read", r#"{"path":"b.txt"}"#, "work")?
+        assert back.ok
+        assert back.text == "hello"
+    }
+}
+
+test "read of a missing file fails with a message the model can read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        let r = t_call("read", r#"{"path":"nope.txt"}"#, "work")?
+        assert !r.ok
+        assert r.text == "could not read nope.txt"
+    }
+}
+
+test "edit replaces the old text and reports a miss" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let _ = t_call("write", r#"{"path":"a.txt","text":"one two one"}"#, "work")?
+        let e = t_call("edit", r#"{"path":"a.txt","old":"one","new":"1"}"#, "work")?
+        assert e.ok
+        let back = t_call("read", r#"{"path":"a.txt"}"#, "work")?
+        assert back.text == "1 two 1"
+        let miss = t_call("edit", r#"{"path":"a.txt","old":"zzz","new":"x"}"#, "work")?
+        assert !miss.ok
+        assert miss.text == "text not found in a.txt"
+    }
+}
+
+test "grep finds matching lines with path and line number" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work/src")?
+        let _ = t_call("write", r#"{"path":"src/a.blood","text":"fn alpha()\nfn beta()\n"}"#, "work")?
+        let _ = t_call("write", r#"{"path":"src/b.blood","text":"fn beta()\n"}"#, "work")?
+        let g = t_call("grep", r#"{"pattern":"beta"}"#, "work")?
+        assert g.ok
+        assert g.text == "src/a.blood:2: fn beta()\nsrc/b.blood:1: fn beta()\n"
+        let none = t_call("grep", r#"{"pattern":"gamma"}"#, "work")?
+        assert !none.ok
+        assert none.text == "no matches for gamma"
+    }
+}
+
+test "find lists files under the root and filters by substring" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work/src")?
+        let _ = t_call("write", r#"{"path":"src/a.blood","text":"x"}"#, "work")?
+        let _ = t_call("write", r#"{"path":"notes.md","text":"y"}"#, "work")?
+        let f = t_call("find", r#"{"contains":".blood"}"#, "work")?
+        assert f.ok
+        assert f.text == "src/a.blood\n"
+        let all = t_call("find", r#"{}"#, "work")?
+        assert all.text == "notes.md\nsrc/a.blood\n"
+    }
+}
+
+test "bad arguments and unknown tools come back as readable failures" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        let bad = t_call("read", r#"{}"#, "work")?
+        assert !bad.ok
+        assert bad.text == "read expects {path}"
+        let err = try {
+            let _out = Tools.call(ToolCall { id: "c1", name: "teleport", args: "{}" }, "work")?
+            ToolError { detail: "no failure" }
+        } catch { e => e }
+        assert err.detail == "unknown tool teleport"
+    }
+}
+
+test "bash runs a command in the root and reports its output" {
+    provide { std.sys.Host, Tools.Local } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let out = Tools.call(ToolCall { id: "c1", name: "bash", args: r#"{"command":"printf hi > out.txt && cat out.txt"}"# }, t.path())?
+        assert out.ok
+        assert out.text.contains("stdout:\nhi\n")
+        assert out.text.contains("exit code 0")
+        let saved = std.sys.Fs.read_text(t.join("out.txt"))?
+        assert saved == "hi"
+    }
+}
+
+test "a failing command still returns its output" {
+    provide { std.sys.Host, Tools.Local } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let out = Tools.call(ToolCall { id: "c1", name: "bash", args: r#"{"command":"echo oops >&2; exit 3"}"# }, t.path())?
+        assert !out.ok
+        assert out.text.contains("exit code 3")
+        assert out.text.contains("oops")
+    }
+}
+
+test "the tool menu names six tools with schema text" {
+    let specs = tool_specs()
+    assert specs.len() == 6
+    assert specs[0].name == "read"
+    assert specs[0].parameters.contains("\"path\"")
+    assert specs[5].name == "find"
+}
