@@ -105,13 +105,6 @@ layer Tools.Flood: Tools {
     }
 }
 
-layer Tools.Slow: Tools needs { std.tasks.Tasks } {
-    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
-        std.tasks.sleep(std.time.seconds(5)) ?? ()
-        ToolOutcome { text: "late", ok: true }
-    }
-}
-
 test "a huge tool result is clipped before it enters the transcript" {
     let messages: Vec<Message> = [Message.User { text: "hi" }]
     let out = provide { Llm.Scripted, Tools.Flood, std.tasks.Tasks.Deterministic } {
@@ -123,14 +116,6 @@ test "a huge tool result is clipped before it enters the transcript" {
         _ => 0,
     }
     assert shown == 8016
-}
-
-test "a tool that overruns its timeout comes back as a failure text" {
-    provide { Tools.Slow, std.tasks.Tasks.Deterministic } {
-        let out = call_tool_for(ToolCall { id: "c1", name: "slow", args: "{}" }, ".", 1)
-        assert !out.ok
-        assert out.text == "tool timed out after 1s"
-    }
 }
 
 test "an error event encodes with its message" {

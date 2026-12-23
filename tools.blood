@@ -18,8 +18,13 @@ pub service Tools {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError }
 }
 
-/// The tool menu sent with every request: names, descriptions, JSON Schema texts.
+/// The six local tools, without the interpreter.
 pub fn tool_specs() -> Vec<ToolSpec> {
+    tool_specs_for(false)
+}
+
+/// The tool menu sent with every request. `context_repl` adds the `repl` tool.
+pub fn tool_specs_for(context_repl: bool) -> Vec<ToolSpec> {
     let specs: Vec<ToolSpec> = []
     specs.push(ToolSpec {
         name: "read",
@@ -46,6 +51,13 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         description: "Search files under the working directory for a regular expression. Returns path:line: text.",
         parameters: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory to search, relative to the working directory"}},"required":["pattern"]}"#,
     })
+    if context_repl {
+        specs.push(ToolSpec {
+            name: "repl",
+            description: "Run Python in a persistent interpreter for this session. Print to see output. Call llm(prompt) to ask a sub-model a question and get its text answer.",
+            parameters: r#"{"type":"object","properties":{"code":{"type":"string","description":"Python source to run in the shared interpreter"}},"required":["code"]}"#,
+        })
+    }
     specs.push(ToolSpec {
         name: "find",
         description: "List files under the working directory whose relative path contains a substring.",
@@ -238,32 +250,37 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 }
 
 /// Answers tool calls from the local machine: six tools over `std.sys.Fs` and `std.sys.Process`.
+pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    if call.name == "read" {
+        let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
+        return tool_read(a, root)
+    }
+    if call.name == "write" {
+        let a = try { std.json.decode<WriteArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("write expects {path, text}") }
+        return tool_write(a, root)
+    }
+    if call.name == "edit" {
+        let a = try { std.json.decode<EditArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("edit expects {path, old, new}") }
+        return tool_edit(a, root)
+    }
+    if call.name == "bash" {
+        let a = try { std.json.decode<BashArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("bash expects {command}") }
+        return tool_bash(a, root)
+    }
+    if call.name == "grep" {
+        let a = try { std.json.decode<GrepArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("grep expects {pattern}") }
+        return tool_grep(a, root)
+    }
+    if call.name == "find" {
+        let a = try { std.json.decode<FindArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("find expects {contains}") }
+        return tool_find(a, root)
+    }
+    fail ToolError { detail: "unknown tool ${call.name}" }
+}
+
+/// The plain tool host: the six local tools, no interpreter.
 pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
-        if call.name == "read" {
-            let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
-            return tool_read(a, root)
-        }
-        if call.name == "write" {
-            let a = try { std.json.decode<WriteArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("write expects {path, text}") }
-            return tool_write(a, root)
-        }
-        if call.name == "edit" {
-            let a = try { std.json.decode<EditArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("edit expects {path, old, new}") }
-            return tool_edit(a, root)
-        }
-        if call.name == "bash" {
-            let a = try { std.json.decode<BashArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("bash expects {command}") }
-            return tool_bash(a, root)
-        }
-        if call.name == "grep" {
-            let a = try { std.json.decode<GrepArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("grep expects {pattern}") }
-            return tool_grep(a, root)
-        }
-        if call.name == "find" {
-            let a = try { std.json.decode<FindArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("find expects {contains}") }
-            return tool_find(a, root)
-        }
-        fail ToolError { detail: "unknown tool ${call.name}" }
+        local_call(call, root)?
     }
 }

@@ -1,0 +1,252 @@
+namespace blood_pi
+
+/// Why the interpreter could not be reached, died, or sent a frame we cannot read.
+@derive(Eq, Show)
+pub struct ReplError {
+    detail: str
+}
+
+/// The Python driver: a persistent namespace, `print` captured per request, and `llm(prompt)`
+/// which writes a control frame to the host and blocks for the reply.
+pub const PY_DRIVER: str = r#"import sys, json, io, contextlib
+ns = {}
+def llm(prompt):
+    sys.__stdout__.write(json.dumps({"llm": prompt}) + "\n")
+    sys.__stdout__.flush()
+    line = sys.stdin.readline()
+    if not line:
+        raise RuntimeError("host closed")
+    resp = json.loads(line)
+    if not resp.get("ok"):
+        raise RuntimeError(resp.get("error", "llm failed"))
+    return resp.get("text", "")
+ns["llm"] = llm
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "define" in req:
+        ns[req["name"]] = req["value"]
+        sys.stdout.write(json.dumps({"ok": True, "out": ""}) + "\n")
+        sys.stdout.flush()
+        continue
+    buf = io.StringIO()
+    ok = True
+    try:
+        with contextlib.redirect_stdout(buf):
+            exec(req.get("code", ""), ns)
+    except Exception as e:
+        ok = False
+        buf.write(type(e).__name__ + ": " + str(e))
+    sys.stdout.write(json.dumps({"ok": ok, "out": buf.getvalue()}) + "\n")
+    sys.stdout.flush()
+"#;
+
+/// Most sub-model calls one interpreter session may make.
+pub const MAX_SUB_CALLS: u64 = 4
+
+/// How long one frame read may wait.
+pub const LINE_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// A tool result over this many bytes becomes a `blob_N` variable in `--context repl` mode.
+pub const BLOB_THRESHOLD: u64 = 2000
+
+/// Line reader over a child's stdout: a byte buffer plus the offset already consumed.
+pub struct Lines {
+    buf: std.bytes.Bytes
+    head: u64
+}
+
+pub fn Lines.new() -> Lines {
+    Lines { buf: std.bytes.Bytes.new(), head: 0 }
+}
+
+/// The next line from `child`, reading more bytes only when the buffer has none left.
+pub fn Lines.read_from(mut l: Lines, mut child: std.sys.IoChild, timeout_ns: u64) -> str
+    needs { std.sys.Process } fails { ReplError } {
+    loop {
+        let view = l.buf.view_of()
+        let at = l.head
+        while at < view.len() && view[at] != '\n' { at += 1 }
+        if at < view.len() {
+            let line = try { l.buf.to_str_range(l.head, at)? } catch {
+                std.Malformed { .. } => fail ReplError { detail: "interpreter wrote non-UTF-8" },
+            }
+            l.head = at + 1
+            break line
+        }
+        let n = try { child.read_stdout_within(mut l.buf, timeout_ns)? } catch {
+            std.sys.IoError { .. } => fail ReplError { detail: "interpreter read failed" },
+        }
+        if n == 0 { fail ReplError { detail: "interpreter closed" } }
+    }
+}
+
+/// The persistent interpreter a session drives.
+pub struct Repl {
+    child: std.sys.IoChild
+    lines: Lines
+    blobs: u64
+    calls: u64
+}
+
+/// One frame from the interpreter: either a sub-model request or a result.
+priv struct Frame {
+    llm: Option<str>
+    ok: bool
+    out: str
+}
+
+priv fn frame_of(line: str) -> Frame fails { ReplError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    try { read_frame(c)? } catch {
+        std.json.Bad { .. } => fail ReplError { detail: "interpreter sent a frame that is not JSON" },
+    }
+}
+
+priv fn read_frame(c: std.json.Cursor) -> Frame fails { std.json.Bad } {
+    let llm: Option<str> = if c.get_field("llm")? is .Some(v) { .Some(v.as_str()?) } else { .None }
+    let ok = if c.get_field("ok")? is .Some(v) { v.as_bool()? } else { true }
+    let out = if c.get_field("out")? is .Some(v) { v.as_str()? } else { "" }
+    Frame { llm, ok, out }
+}
+
+@derive(std.Json)
+priv struct CodeFrame {
+    code: str
+}
+
+@derive(std.Json)
+priv struct DefineFrame {
+    define: str
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct JsonReply {
+    ok: bool
+    text: str = ""
+    error: str = ""
+}
+
+/// Starts a Python interpreter and waits until it says READY.
+pub fn Repl.spawn() -> Repl needs { std.sys.Process } fails { std.sys.IoError, ReplError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, PY_DRIVER)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let r = Repl { child, lines: Lines.new(), blobs: 0, calls: 0 }
+    let hello = try { r.lines.read_from(mut r.child, LINE_TIMEOUT_NS)? } catch {
+        e => {
+            Repl.close(move r)
+            fail e
+        },
+    }
+    if hello.trim() != "READY" {
+        Repl.close(move r)
+        fail ReplError { detail: "interpreter did not start: ${hello}" }
+    }
+    r
+}
+
+/// Spends the interpreter: closes stdin and reaps the child.
+pub fn Repl.close(move r: Repl) needs { std.sys.Process } {
+    r.child.close_stdin()
+    let _ = r.child.close() ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+/// Writes one JSON frame line to the interpreter's stdin.
+priv fn Repl.send(mut r: Repl, line: str) needs { std.sys.Process } fails { ReplError } {
+    let out = std.bytes.of_str("")
+    out.push_str(line)
+    out.push_byte('\n')
+    try { r.child.write_all(out) ? } catch { std.sys.IoError { .. } => fail ReplError { detail: "interpreter stdin closed" } }
+}
+
+/// Serves one `llm()` control frame with a recursive model call, bounded by MAX_SUB_CALLS.
+priv fn Repl.answer(mut r: Repl, prompt: str) -> str needs { Llm, std.sys.Process, std.tasks.Tasks } fails { ReplError } {
+    if r.calls >= MAX_SUB_CALLS {
+        r.send(std.json.encode(JsonReply { ok: false, error: "sub-call budget spent (${MAX_SUB_CALLS})" }))?
+        return ""
+    }
+    r.calls += 1
+    let req = ChatRequest { messages: [Message.User { text: prompt.clone() }], tools: [] }
+    let reply = try {
+        let m = Llm.complete(req, { _d => true })?
+        JsonReply { ok: true, text: m.text }
+    } catch {
+        e => JsonReply { ok: false, error: "sub-call failed" },
+    }
+    r.send(std.json.encode(reply))?
+    ""
+}
+
+/// Runs `code` in the persistent interpreter and returns what it printed.
+pub fn Repl.run(mut r: Repl, code: str) -> str
+    needs { std.sys.Process, Llm, std.tasks.Tasks } fails { ReplError } {
+    r.send(std.json.encode(CodeFrame { code: code.clone() }))?
+    loop {
+        let line = r.lines.read_from(mut r.child, LINE_TIMEOUT_NS)?
+        if line.trim().len() == 0 { continue }
+        let f = frame_of(line)?
+        if f.llm is .Some(prompt) {
+            let _ = r.answer(prompt)?
+            continue
+        }
+        break f.out
+    }
+}
+
+/// Stores `value` in the interpreter namespace as `blob_N` and answers the handle text.
+pub fn Repl.define_blob(mut r: Repl, value: str) -> str needs { std.sys.Process } fails { ReplError } {
+    r.blobs += 1
+    let name = "blob_${r.blobs}"
+    r.send(std.json.encode(DefineFrame { define: "define", name: name.clone(), value: value.clone() }))?
+    loop {
+        let line = r.lines.read_from(mut r.child, LINE_TIMEOUT_NS)?
+        if line.trim().len() == 0 { continue }
+        let _f = frame_of(line)?
+        break "${name} holds ${value.len()} bytes; read it with the repl tool, e.g. print(${name}[:2000])"
+    }
+}
+
+@derive(std.Json)
+priv struct ReplCode {
+    code: str
+}
+
+/// Reaps the interpreter behind a mutex handle (a layer's teardown).
+priv fn close_guarded(move m: std.sync.Mutex<Repl>) needs { std.sys.Process } {
+    Repl.close(std.sync.Mutex.into_inner(move m))
+}
+
+/// The tool host with a persistent Python interpreter behind the `repl` tool.
+/// With `context_repl: true`, a tool result over BLOB_THRESHOLD bytes becomes a `blob_N` handle.
+pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool): Tools
+    needs { std.sys.Fs, std.sys.Process, Llm, std.tasks.Tasks } {
+    defer close_guarded(move repl)
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        if call.name == "repl" {
+            let a = try { std.json.decode<ReplCode>(call.args)? } catch {
+                std.json.Bad { .. } => return ToolOutcome { text: "repl expects {code}", ok: false },
+            }
+            let text = repl.with { mut r =>
+                try { r.run(a.code)? } catch { e => "repl failed: ${e.detail}" }
+            }
+            return ToolOutcome { text, ok: true }
+        }
+        let out = local_call(call, root)?
+        if context_repl && out.text.len() > BLOB_THRESHOLD {
+            let handle = repl.with { mut r =>
+                try { r.define_blob(out.text)? } catch { e => out.text.clone() }
+            }
+            return ToolOutcome { text: handle, ok: out.ok }
+        }
+        out
+    }
+}

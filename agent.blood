@@ -1,8 +1,5 @@
 namespace blood_pi
 
-/// How long one tool call may run.
-const TOOL_SECONDS: i64 = 60
-
 /// The most bytes of tool output that enter the transcript.
 const MAX_RESULT: u64 = 8000
 
@@ -22,7 +19,7 @@ pub fn run_agent(
     max_turns: u64,
     root: str,
     on_event: |Event| -> bool,
-) -> RunOutcome needs { Llm, Tools, std.tasks.Tasks } fails { LlmError } {
+) -> RunOutcome needs { Llm, Tools } fails { LlmError } {
     let turn: u64 = 0
     let last_text: str = ""
     while turn < max_turns {
@@ -55,20 +52,14 @@ pub fn run_agent(
     RunOutcome { text: last_text, turns: turn, stop: "max_turns" }
 }
 
-/// One tool call, bounded in time by TOOL_SECONDS and in size by MAX_RESULT.
-priv fn call_tool(c: ToolCall, root: str) -> ToolOutcome needs { Tools, std.tasks.Tasks } {
-    call_tool_for(c, root, TOOL_SECONDS)
-}
-
-/// `call_tool` with an explicit time limit, so tests can use a short one.
-priv fn call_tool_for(c: ToolCall, root: str, seconds: i64) -> ToolOutcome needs { Tools, std.tasks.Tasks } {
+/// One tool call, bounded in size by MAX_RESULT. Each tool enforces its own time limit:
+/// `bash` sets `std.sys.timeout`; a wrapper `with_timeout` here would run the call on a worker,
+/// and the `Tools` service is not shareable because the interpreter host holds a linear child.
+priv fn call_tool(c: ToolCall, root: str) -> ToolOutcome needs { Tools } {
     let raw = try {
-        with_timeout(std.time.seconds(seconds)) {
-            Tools.call(c.clone(), root)?
-        }
+        Tools.call(c.clone(), root)?
     } catch {
         ToolError { detail } => ToolOutcome { text: detail.clone(), ok: false },
-        std.tasks.Timeout { .. } => ToolOutcome { text: "tool timed out after ${seconds}s", ok: false },
     }
     ToolOutcome { text: clip_result(raw.text), ok: raw.ok }
 }

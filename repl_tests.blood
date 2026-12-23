@@ -1,0 +1,78 @@
+namespace blood_pi
+
+/// A sub-model that echoes the prompt back with a prefix.
+layer Llm.Echo: Llm {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError } {
+        let last = req.messages.get_view(req.messages.len() - 1)
+        let text = match last {
+            .Some(m) => match m {
+                .User { text } => "sub:${text}",
+                _ => "sub:unknown",
+            },
+            .None => "sub:none",
+        }
+        let _ = on_delta(Delta.Text(text.clone()))
+        AssistantMessage { text, tool_calls: [] }
+    }
+}
+
+test "the interpreter keeps state between calls and captures print" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        defer Repl.close(move r)
+        let out = r.run("x = 6 * 7\nprint(x)")?
+        assert out == "42\n"
+        let out2 = r.run("print(x + 1)")?
+        assert out2 == "43\n"
+    }
+}
+
+test "llm() inside the interpreter reaches the model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        defer Repl.close(move r)
+        let out = r.run("print(llm('what is 2+2'))")?
+        assert out == "sub:what is 2+2\n"
+    }
+}
+
+test "a python error comes back as the result text, not a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        defer Repl.close(move r)
+        let out = r.run("print(1/0)")?
+        assert out.contains("ZeroDivisionError")
+    }
+}
+
+test "a big result becomes a blob the interpreter can read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        defer Repl.close(move r)
+        let handle = r.define_blob("hello blob")?
+        assert handle.contains("blob_1")
+        let out = r.run("print(blob_1)")?
+        assert out == "hello blob\n"
+    }
+}
+
+test "the repl tool is reachable through the tool host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        let mutex = std.sync.Mutex.new(move r)
+        provide { Tools.Console(move mutex, false) } {
+            let out = Tools.call(ToolCall { id: "c1", name: "repl", args: r#"{"code":"print(6*7)"}"# }, ".")?
+            assert out.ok
+            assert out.text == "42\n"
+        }
+    }
+}
+
+test "the sub-call budget is enforced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let r = Repl.spawn()?
+        defer Repl.close(move r)
+        let out = r.run("for i in range(6): print(llm('q'))")?
+        assert out.contains("sub-call budget spent")
+    }
+}

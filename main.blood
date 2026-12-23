@@ -31,6 +31,9 @@ pub struct Args {
     /// Tools to offer: `all` or `none`
     @cli.Command(help: "Tools to offer: all or none")
     tools: str = "all",
+    /// Context mode: `full` keeps tool output in the transcript, `repl` keeps big results as blobs in the interpreter
+    @cli.Command(help: "Context mode: full or repl")
+    context: str = "full",
 }
 
 /// Writes one event as a JSON line to stdout.
@@ -71,38 +74,46 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         http.tls.Live,
         Transport.Live(stream_cfg, tok),
         Llm.OpenAi(oc),
-        Tools.Local,
     } {
-        run_logged(args, tok)
+        run_with_tools(args, tok)
     }
     std.tasks.CancelSource.close(move source)
     code
 }
 
-/// Runs one prompt with a signal watcher: SIGINT or SIGTERM cancels the open stream.
-priv fn run_logged(args: Args, tok: std.tasks.CancelToken) -> u8
-    needs { Llm, Tools, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
-    scope {
-        let watcher = fork { watch_and_cancel(tok) }
-        let code = run_once(args)
-        // The watcher polls every 100 ms; cancelling the token ends its loop, then we join it.
-        std.tasks.CancelToken.cancel(tok)
-        std.tasks.Task.join_ok(move watcher)
-        code
+/// Picks the tool host for the context mode and runs one prompt. The interpreter is created
+/// inside the provide that owns it, so its linear child is closed when the run ends.
+priv fn run_with_tools(args: Args, _tok: std.tasks.CancelToken) -> u8
+    needs { Llm, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if args.context == "repl" {
+        if spawn_repl() is .Some(r) {
+            let guard = std.sync.Mutex.new(move r)
+            provide { Tools.Console(move guard, true) } {
+                run_once(args)
+            }
+        } else {
+            1
+        }
+    } else {
+        provide { Tools.Local } {
+            run_once(args)
+        }
     }
 }
 
-/// Waits for SIGINT or SIGTERM in 100 ms slices and cancels the run's token.
-/// A slice, not an endless wait: a blocked `Signals.wait` is not woken by cancellation.
-priv fn watch_and_cancel(tok: std.tasks.CancelToken) needs { std.sys.Signals, std.tasks.Tasks } {
-    let w = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => return }
-    while !std.tasks.CancelToken.is_cancelled(tok) {
-        if (std.sys.Signals.wait(w, .Some(100_000_000)) ?? .None) is .Some(_) {
-            std.tasks.CancelToken.cancel(tok)
-            break
-        }
+/// Starts the interpreter, or reports why it could not start and answers `None`.
+priv fn spawn_repl() -> Option<Repl> needs { std.sys.Process, std.sys.Stdio } {
+    let r = try { Repl.spawn()? } catch {
+        std.sys.IoError { .. } => {
+            emit(Event.Error { message: "bpi: could not start python3" })
+            return .None
+        },
+        ReplError { detail } => {
+            emit(Event.Error { message: "bpi: interpreter: ${detail}" })
+            return .None
+        },
     }
-    std.sys.SignalWatcher.close(move w) ?? ()
+    .Some(r)
 }
 
 /// Loads the session, runs the loop, writes events and saves the session.
@@ -116,7 +127,7 @@ priv fn run_once(args: Args) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys.Fs
     if args.prompt.len() > 0 {
         messages.push(Message.User { text: args.prompt.clone() })
     }
-    let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs() }
+    let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs_for(args.context == "repl") }
     let outcome = try {
         run_agent(mut messages, specs, args.max_turns, args.root, { ev => { emit(ev); true } })?
     } catch {
