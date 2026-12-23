@@ -109,3 +109,24 @@ test "the tool menu names six tools with schema text" {
     assert specs[0].parameters.contains("\"path\"")
     assert specs[5].name == "find"
 }
+
+test "a caret anchor matches a line that is not the first" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let _ = t_call("write", r#"{"path":"a.txt","text":"alpha\nbeta\n"}"#, "work")?
+        let g = t_call("grep", r#"{"pattern":"^beta"}"#, "work")?
+        assert g.ok
+        assert g.text == "a.txt:2: beta\n"
+    }
+}
+
+test "a line with two matches is reported once, and a binary file is skipped" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let _ = t_call("write", r#"{"path":"a.txt","text":"beta beta\n"}"#, "work")?
+        let _ = t_call("write", r#"{"path":"bin.dat","text":"beta\u0000beta\n"}"#, "work")?
+        let g = t_call("grep", r#"{"pattern":"beta"}"#, "work")?
+        assert g.ok
+        assert g.text == "a.txt:1: beta beta\n"
+    }
+}

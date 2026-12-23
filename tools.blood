@@ -205,8 +205,11 @@ priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process
 }
 
 priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+    // `(?m)` makes `^` and `$` match at line edges, so one search over the whole file answers
+    // what one search per line used to, without a call per line. Runs on the calling thread:
+    // a worker would reach the `Tools` layer, and the interpreter host is not `Shareable`.
     let matcher = try {
-        regex.Matcher.compile(a.pattern, regex.CompileOptions {})?
+        regex.Matcher.compile("(?m)${a.pattern}", regex.CompileOptions {})?
     } catch {
         regex.Refused { .. } => return fail_text("bad pattern ${a.pattern}"),
     }
@@ -217,19 +220,42 @@ priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     for f in files {
         if hits >= 100 { break }
         let full = std.path.join(root, f)
-        let text = std.sys.Fs.read_text(full) ?? ""
-        if text.len() == 0 { continue }
-        let ln: u64 = 0
-        for row in text.lines() {
-            ln += 1
-            if regex.is_match(matcher, row) {
-                out.push("${f}:${ln}: ${row}\n")
-                hits += 1
-                if hits >= 100 { break }
+        let data: Vec<u8> = std.sys.Fs.read(full) ?? []
+        if data.len() == 0 { continue }
+        if has_nul(data, GLOB_BINARY_PROBE) { continue }
+        let pos: u64 = 0
+        let line_no: u64 = 1
+        loop {
+            let sp = match regex.Matcher.find_bytes_at(matcher, data, pos) {
+                .Some(hit) => hit,
+                .None => break,
             }
+            loop {
+                let nl = std.bytes.find_byte(data, pos, sp.lo, '\n')
+                if nl >= sp.lo { break }
+                line_no += 1
+                pos = nl + 1
+            }
+            let line_end = std.bytes.find_byte(data, sp.lo, data.len(), '\n')
+            let row = std.text.from_utf8_lossy(data[pos..line_end])
+            out.push("${f}:${line_no}: ${row}\n")
+            hits += 1
+            if hits >= 100 { break }
+            if line_end >= data.len() { break }
+            pos = line_end + 1
+            line_no += 1
         }
     }
     if hits == 0 { fail_text("no matches for ${a.pattern}") } else { ok_text(clip(out, MAX_OUT)) }
+}
+
+/// How many leading bytes are checked for a NUL before a file is treated as binary.
+priv const GLOB_BINARY_PROBE: u64 = 8192
+
+/// Whether the first `limit` bytes of `data` hold a NUL byte.
+priv fn has_nul(data: [u8], limit: u64) -> bool {
+    let end = if data.len() < limit { data.len() } else { limit }
+    std.bytes.find_byte(data, 0, end, 0) < end
 }
 
 priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
@@ -283,4 +309,11 @@ pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         local_call(call, root)?
     }
+}
+
+/// Arguments of the `grep` tool, also used by `bpi benchgrep`.
+@derive(std.Json)
+pub struct BenchGrepArgs {
+    pattern: str
+    path: str = ""
 }
