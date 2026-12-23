@@ -1,0 +1,117 @@
+namespace blood_pi
+
+priv fn t_decode(data: str) -> Vec<Delta> fails { std.json.Bad } {
+    decode_chunk(std.bytes.of_str(data))?
+}
+
+priv fn t_feed(mut a: Assembler, chunk: str) fails { std.json.Bad } {
+    let ds = t_decode(chunk)?
+    for d in move ds { a.push(move d) }
+}
+
+const TEXT_CHUNK: str = r#"{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}"#
+
+const CALL_1: str = r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":""}},{"index":1,"id":"call_b","type":"function","function":{"name":"grep","arguments":"{\"pat"}}]},"finish_reason":null}]}"#
+const CALL_2: str = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.blood\"}"}},{"index":1,"function":{"arguments":"tern\":\"x\"}"}}]},"finish_reason":null}]}"#
+const CALL_3: str = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+
+test "a text chunk decodes to one Text delta" {
+    let ds = t_decode(TEXT_CHUNK)?
+    assert ds.len() == 1
+    assert ds[0] == Delta.Text("Hi")
+}
+
+test "a null content yields no delta" {
+    let ds = t_decode(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}"#)?
+    assert ds.len() == 0
+}
+
+test "finish_reason and DONE are reported" {
+    let ds = t_decode(CALL_3)?
+    assert ds.len() == 1
+    assert ds[0] == Delta.Finish("tool_calls")
+    let done = t_decode("[DONE]")?
+    assert done.len() == 1
+    assert done[0] == Delta.Done
+}
+
+test "whitespace around a payload is ignored" {
+    let ds = t_decode("  \r\n{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n")?
+    assert ds.len() == 1
+    assert ds[0] == Delta.Text("Hi")
+}
+
+test "a tool call split across chunks assembles into one message" {
+    let a = Assembler.new()
+    t_feed(mut a, CALL_1)?
+    t_feed(mut a, CALL_2)?
+    t_feed(mut a, CALL_3)?
+    t_feed(mut a, "[DONE]")?
+    let m = a.finish()
+    assert m.text == ""
+    assert m.tool_calls.len() == 2
+    assert m.tool_calls[0].id == "call_a"
+    assert m.tool_calls[0].name == "read"
+    assert m.tool_calls[0].args == r#"{"path":"a.blood"}"#
+    assert m.tool_calls[1].id == "call_b"
+    assert m.tool_calls[1].name == "grep"
+    assert m.tool_calls[1].args == r#"{"pattern":"x"}"#
+}
+
+test "text and tool calls in one message both survive" {
+    let a = Assembler.new()
+    t_feed(mut a, r#"{"choices":[{"index":0,"delta":{"content":"Let me look."},"finish_reason":null}]}"#)?
+    t_feed(mut a, CALL_1)?
+    t_feed(mut a, CALL_2)?
+    let m = a.finish()
+    assert m.text == "Let me look."
+    assert m.tool_calls.len() == 2
+}
+
+test "an error payload becomes an Error delta" {
+    let ds = t_decode(r#"{"error":{"message":"model not found","type":"invalid_request_error"}}"#)?
+    assert ds.len() == 1
+    assert ds[0] == Delta.Error(r#"{"message":"model not found","type":"invalid_request_error"}"#)
+}
+
+test "arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(64) + 1
+    let raw = t.bytes(n)
+    let out: Vec<Delta> = try { decode_chunk(raw)? } catch { std.json.Bad { .. } => Vec.new() }
+    assert out.len() >= 0
+}
+
+test "any prefix of a chunk fails cleanly or decodes" (seed: u64, mut t: std.Tape) {
+    let raw = std.bytes.of_str(CALL_1)
+    let cut = t.pick(raw.len())
+    let part = raw[0..cut]
+    let out: Vec<Delta> = try { decode_chunk(part)? } catch { std.json.Bad { .. } => Vec.new() }
+    assert out.len() >= 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_decode_into(data: [u8], mut out: Vec<Delta>) -> u64 fails { std.json.Bad } {
+    decode_chunk_into(data, mut out)?
+    out.len()
+}
+
+test "a short text chunk decodes without allocating" {
+    let out: Vec<Delta> = Vec.with_capacity<Delta>(4)
+    let data = r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#
+    let n = t_decode_into(std.bytes.of_str(data), mut out)?
+    assert n == 1
+    assert out[0] == Delta.Text("Hi")
+}
+
+test "decoding a hundred chunks in a row allocates nothing" {
+    let chunk = std.bytes.of_str(r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#)
+    let out: Vec<Delta> = Vec.with_capacity<Delta>(4)
+    let before = std.perf.heap_allocs()
+    let i: u64 = 0
+    while i < 100 {
+        out.clear()
+        t_decode_into(chunk, mut out)?
+        i += 1
+    }
+    assert std.perf.heap_allocs() == before
+}

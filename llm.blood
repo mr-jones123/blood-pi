@@ -1,0 +1,16 @@
+namespace blood_pi
+
+/// One tool call the model asked for, with its arguments still as JSON text.
+@derive(Eq, Show)
+pub struct ToolCall {
+    id: str
+    name: str
+    args: str
+}
+
+/// What one assistant turn produced.
+@derive(Eq, Show)
+pub struct AssistantMessage {
+    text: str
+    tool_calls: Vec<ToolCall>
+}

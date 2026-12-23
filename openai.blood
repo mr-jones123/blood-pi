@@ -1,0 +1,135 @@
+namespace blood_pi
+
+/// One piece of an OpenAI-compatible `/chat/completions` stream.
+@derive(Eq, Show)
+pub enum Delta {
+    Text(str)
+    ToolStart { index: u64, id: str, name: str }
+    ToolArgs { index: u64, args: str }
+    Finish(str)
+    Error(str)
+    Done
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+/// `data` without ASCII whitespace at either end, as a view of `data`.
+priv fn trim_ws(data: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = data.len()
+    while start < end && is_space(data[start]) { start += 1 }
+    while end > start && is_space(data[end - 1]) { end -= 1 }
+    data[start..end]
+}
+
+priv fn str_of(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? is .Str { .Some(c.as_str()?) } else { .None }
+}
+
+/// Appends what one SSE `data:` payload says to `out`.
+pub fn decode_chunk_into(data: [u8], mut out: Vec<Delta>) fails { std.json.Bad } {
+    let body = trim_ws(data)
+    if body.len() == 0 { return }
+    if std.bytes.eq(body, b"[DONE]") {
+        out.push(Delta.Done)
+        return
+    }
+    let root = std.json.Cursor.new(body)
+    if root.get_field("error")? is .Some(err) {
+        out.push(Delta.Error(std.text.from_utf8_lossy(err.raw()?)))
+        return
+    }
+    let .Some(choices) = root.get_field("choices")? else { return }
+    let choices_it = choices
+    let .Some(first) = choices_it.next_elem()? else { return }
+    if first.get_field("delta")? is .Some(delta) {
+        if delta.get_field("content")? is .Some(content) {
+            if str_of(content)? is .Some(text) {
+                if text.len() > 0 { out.push(Delta.Text(text)) }
+            }
+        }
+        if delta.get_field("tool_calls")? is .Some(calls) {
+            let calls_it = calls
+            while calls_it.next_elem()? is .Some(call) {
+                let index: u64 = if call.get_field("index")? is .Some(ix) { ix.as_u64()? } else { 0 }
+                let id = if call.get_field("id")? is .Some(v) { str_of(v)? ?? "" } else { "" }
+                let name: str = ""
+                let args: str = ""
+                if call.get_field("function")? is .Some(f) {
+                    if f.get_field("name")? is .Some(n) { name = str_of(n)? ?? "" }
+                    if f.get_field("arguments")? is .Some(a) { args = str_of(a)? ?? "" }
+                }
+                if id.len() > 0 || name.len() > 0 {
+                    out.push(Delta.ToolStart { index, id: id.clone(), name: name.clone() })
+                }
+                if args.len() > 0 {
+                    out.push(Delta.ToolArgs { index, args })
+                }
+            }
+        }
+    }
+    if first.get_field("finish_reason")? is .Some(fr) {
+        if str_of(fr)? is .Some(reason) { out.push(Delta.Finish(reason)) }
+    }
+}
+
+/// What one SSE `data:` payload says.
+pub fn decode_chunk(data: [u8]) -> Vec<Delta> fails { std.json.Bad } {
+    let out: Vec<Delta> = []
+    decode_chunk_into(data, mut out)?
+    out
+}
+
+/// Folds stream deltas into the assistant message they describe.
+pub struct Assembler {
+    text: str
+    calls: Vec<ToolCall>
+}
+
+pub fn Assembler.new() -> Assembler {
+    Assembler { text: "", calls: [] }
+}
+
+priv fn ensure_call(mut a: Assembler, index: u64) -> u64 {
+    while a.calls.len() <= index {
+        a.calls.push(ToolCall { id: "", name: "", args: "" })
+    }
+    index
+}
+
+pub fn Assembler.push(mut a: Assembler, move d: Delta) {
+    match d {
+        .Text(t) => a.text.push(t),
+        .ToolStart { index, id, name } => {
+            let i = ensure_call(mut a, index)
+            if id.len() > 0 { a.calls[i].id.push(id) }
+            if name.len() > 0 { a.calls[i].name.push(name) }
+        }
+        .ToolArgs { index, args } => {
+            let i = ensure_call(mut a, index)
+            a.calls[i].args.push(args)
+        }
+        .Finish(_) => (),
+        .Error(_) => (),
+        .Done => (),
+    }
+}
+
+pub fn Assembler.finish(move a: Assembler) -> AssistantMessage {
+    AssistantMessage { text: a.text, tool_calls: a.calls }
+}
+
+/// Decode throughput on one small text chunk into a reused buffer.
+pub fn bench_decode_chunk(mut b: std.perf.Bencher) -> u64 {
+    let chunk = std.bytes.of_str(r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#)
+    let out: Vec<Delta> = Vec.with_capacity<Delta>(4)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        decode_chunk_into(chunk, mut out) ?? ()
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
