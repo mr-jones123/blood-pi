@@ -110,7 +110,7 @@ priv fn clip(s: str, max: u64) -> str {
 
 /// `path` taken from `root` unless it is already absolute.
 priv fn at(root: str, path: str) -> str {
-    if path.starts_with("/") { path.clone() } else { std.path.join(root, path.clone()) }
+    if path.starts_with("/") { path.clone() } else { std.path.join(root, path) }
 }
 
 priv fn exit_text(s: std.sys.Exit) -> str {
@@ -126,7 +126,7 @@ priv fn list_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } 
     let dir = at(root, rel)
     let entries = std.sys.Fs.list(dir) ?? []
     for e in entries {
-        let child = if rel.len() == 0 { e.name.clone() } else { std.path.join(rel, e.name.clone()) }
+        let child = if rel.len() == 0 { e.name.clone() } else { std.path.join(rel, e.name) }
         match e.kind {
             .Dir => {
                 if e.name == ".git" || e.name == ".blood" || e.name == "node_modules" || e.name == "target" {
@@ -141,7 +141,7 @@ priv fn list_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } 
 }
 
 priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
-    let full = at(root, a.path.clone())
+    let full = at(root, a.path)
     let text = try { std.sys.Fs.read_text(full)? } catch {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
         std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
@@ -150,16 +150,16 @@ priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 }
 
 priv fn tool_write(a: WriteArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
-    let full = at(root, a.path.clone())
+    let full = at(root, a.path)
     let n = a.text.len()
-    try { std.sys.write_text(full, a.text.clone())? } catch {
+    try { std.sys.write_text(full, a.text)? } catch {
         std.sys.IoError { .. } => return fail_text("could not write ${a.path}"),
     }
     ok_text("wrote ${n} bytes to ${a.path}")
 }
 
 priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
-    let full = at(root, a.path.clone())
+    let full = at(root, a.path)
     let text = try { std.sys.Fs.read_text(full)? } catch {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
         std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
@@ -167,7 +167,7 @@ priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let found = try { std.text.find(text, a.old)? } catch {
         std.NotFound { .. } => return fail_text("text not found in ${a.path}"),
     }
-    let replaced = std.text.replace(text, a.old.clone(), a.new.clone())
+    let replaced = std.text.replace(text, a.old, a.new)
     try { std.sys.write_text(full, replaced)? } catch {
         std.sys.IoError { .. } => return fail_text("could not write ${a.path}"),
     }
@@ -177,8 +177,8 @@ priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process } {
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, a.command.clone())
-    std.sys.in_dir(mut cmd, root.clone())
+    std.sys.arg(mut cmd, a.command)
+    std.sys.in_dir(mut cmd, root)
     std.sys.timeout(mut cmd, a.timeout_ms * 1_000_000)
     let output = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return fail_text("could not start bash"),
@@ -194,17 +194,17 @@ priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process
 
 priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let matcher = try {
-        regex.Matcher.compile(a.pattern.clone(), regex.CompileOptions {})?
+        regex.Matcher.compile(a.pattern, regex.CompileOptions {})?
     } catch {
-        e => return fail_text("bad pattern ${a.pattern}"),
+        regex.Refused { .. } => return fail_text("bad pattern ${a.pattern}"),
     }
     let files: Vec<str> = []
-    list_files(root, a.path.clone(), mut files)
+    list_files(root, a.path, mut files)
     let out = ""
     let hits: u64 = 0
     for f in files {
         if hits >= 100 { break }
-        let full = std.path.join(root, f.clone())
+        let full = std.path.join(root, f)
         let text = std.sys.Fs.read_text(full) ?? ""
         if text.len() == 0 { continue }
         let ln: u64 = 0
@@ -228,7 +228,7 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let n: u64 = 0
     for f in files {
         if a.contains.len() == 0 || f.contains(a.contains) {
-            out.push(f.clone())
+            out.push(f)
             out.push("\n")
             n += 1
             if n >= 200 { break }
@@ -241,27 +241,27 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         if call.name == "read" {
-            let a = try { std.json.decode<ReadArgs>(call.args)? } catch { e => return fail_text("read expects {path}") }
+            let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
             return tool_read(a, root)
         }
         if call.name == "write" {
-            let a = try { std.json.decode<WriteArgs>(call.args)? } catch { e => return fail_text("write expects {path, text}") }
+            let a = try { std.json.decode<WriteArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("write expects {path, text}") }
             return tool_write(a, root)
         }
         if call.name == "edit" {
-            let a = try { std.json.decode<EditArgs>(call.args)? } catch { e => return fail_text("edit expects {path, old, new}") }
+            let a = try { std.json.decode<EditArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("edit expects {path, old, new}") }
             return tool_edit(a, root)
         }
         if call.name == "bash" {
-            let a = try { std.json.decode<BashArgs>(call.args)? } catch { e => return fail_text("bash expects {command}") }
+            let a = try { std.json.decode<BashArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("bash expects {command}") }
             return tool_bash(a, root)
         }
         if call.name == "grep" {
-            let a = try { std.json.decode<GrepArgs>(call.args)? } catch { e => return fail_text("grep expects {pattern}") }
+            let a = try { std.json.decode<GrepArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("grep expects {pattern}") }
             return tool_grep(a, root)
         }
         if call.name == "find" {
-            let a = try { std.json.decode<FindArgs>(call.args)? } catch { e => return fail_text("find expects {contains}") }
+            let a = try { std.json.decode<FindArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("find expects {contains}") }
             return tool_find(a, root)
         }
         fail ToolError { detail: "unknown tool ${call.name}" }

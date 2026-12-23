@@ -39,7 +39,7 @@ layer Tools.Broken: Tools {
 test "a scripted exchange runs the tool, then finishes on the text" {
     let events: Vec<Event> = []
     let messages: Vec<Message> = [Message.User { text: "hi" }]
-    let out = provide { Llm.Scripted, Tools.Echo } {
+    let out = provide { Llm.Scripted, Tools.Echo, std.tasks.Tasks.Deterministic } {
         run_agent(mut messages, tool_specs(), 4, ".", { ev => { events.push(ev.clone()); true } })?
     }
     assert out.turns == 2
@@ -54,7 +54,7 @@ test "a scripted exchange runs the tool, then finishes on the text" {
 test "the loop stops at max_turns" {
     let events: Vec<Event> = []
     let messages: Vec<Message> = [Message.User { text: "go" }]
-    let out = provide { Llm.Endless, Tools.Echo } {
+    let out = provide { Llm.Endless, Tools.Echo, std.tasks.Tasks.Deterministic } {
         run_agent(mut messages, tool_specs(), 2, ".", { ev => { events.push(ev.clone()); true } })?
     }
     assert out.turns == 2
@@ -63,8 +63,8 @@ test "the loop stops at max_turns" {
 
 test "a failing tool is reported to the model, not fatal" {
     let messages: Vec<Message> = [Message.User { text: "hi" }]
-    let out = provide { Llm.Scripted, Tools.Broken } {
-        run_agent(mut messages, tool_specs(), 4, ".", { ev => true })?
+    let out = provide { Llm.Scripted, Tools.Broken, std.tasks.Tasks.Deterministic } {
+        run_agent(mut messages, tool_specs(), 4, ".", { _ev => true })?
     }
     assert out.stop == "done"
     assert out.turns == 2
@@ -78,7 +78,7 @@ test "a session round-trips through JSON lines" {
         Message.ToolResult { call_id: "c1", name: "read", text: "contents" },
     ]
     provide { std.sys.MemFs } {
-        save_session("s.jsonl", messages.clone())?
+        save_session("s.jsonl", messages)?
         let back = load_session("s.jsonl")?
         assert back == messages
         let missing = load_session("nope.jsonl")?
@@ -91,4 +91,64 @@ test "events encode as tagged JSON lines" {
     assert line_text == "{\"type\":\"text\",\"delta\":\"Hi\"}\n"
     assert event_line(Event.Done { turns: 2, text: "ok", stop: "done" })
         == "{\"type\":\"done\",\"turns\":2,\"text\":\"ok\",\"stop\":\"done\"}\n"
+}
+
+layer Tools.Flood: Tools {
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        let big = ""
+        let i: u64 = 0
+        while i < 9000 {
+            big.push("x")
+            i += 1
+        }
+        ToolOutcome { text: big, ok: true }
+    }
+}
+
+layer Tools.Slow: Tools needs { std.tasks.Tasks } {
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        std.tasks.sleep(std.time.seconds(5)) ?? ()
+        ToolOutcome { text: "late", ok: true }
+    }
+}
+
+test "a huge tool result is clipped before it enters the transcript" {
+    let messages: Vec<Message> = [Message.User { text: "hi" }]
+    let out = provide { Llm.Scripted, Tools.Flood, std.tasks.Tasks.Deterministic } {
+        run_agent(mut messages, tool_specs(), 4, ".", { _ev => true })?
+    }
+    assert out.stop == "done"
+    let shown = match messages[2] {
+        .ToolResult { text, .. } => text.len(),
+        _ => 0,
+    }
+    assert shown == 8016
+}
+
+test "a tool that overruns its timeout comes back as a failure text" {
+    provide { Tools.Slow, std.tasks.Tasks.Deterministic } {
+        let out = call_tool_for(ToolCall { id: "c1", name: "slow", args: "{}" }, ".", 1)
+        assert !out.ok
+        assert out.text == "tool timed out after 1s"
+    }
+}
+
+test "an error event encodes with its message" {
+    assert event_line(Event.Error { message: "boom" }) == "{\"type\":\"error\",\"message\":\"boom\"}\n"
+}
+
+test "resuming a transcript appends to it instead of starting over" {
+    let messages: Vec<Message> = [Message.User { text: "first" }]
+    let first = provide { Llm.Scripted, Tools.Echo, std.tasks.Tasks.Deterministic } {
+        run_agent(mut messages, tool_specs(), 4, ".", { _ev => true })?
+    }
+    assert first.text == "all done"
+    assert messages.len() == 4
+    let before = messages.len()
+    messages.push(Message.User { text: "second" })
+    let second = provide { Llm.Scripted, Tools.Echo, std.tasks.Tasks.Deterministic } {
+        run_agent(mut messages, tool_specs(), 4, ".", { _ev => true })?
+    }
+    assert second.text == "all done"
+    assert messages.len() == before + 4
 }

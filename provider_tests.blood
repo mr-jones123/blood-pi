@@ -8,7 +8,7 @@ priv fn t_sse(line: str) -> str { "data: ${line}\n\n" }
 
 priv fn t_sse_all(parts: Vec<str>) -> str {
     let out = ""
-    for p in parts { out.push(p.clone()) }
+    for p in parts { out.push(p) }
     out
 }
 
@@ -31,7 +31,7 @@ test "a replayed tool call keeps its id, name and arguments" {
     let sse = t_sse_all([t_sse(CALL_1), t_sse(CALL_2), t_sse(CALL_3), t_sse("[DONE]")])
     let req = ChatRequest { messages: [Message.User { text: "look" }], tools: [] }
     provide { Transport.Replay(sse), Llm.OpenAi(t_cfg()) } {
-        let m = Llm.complete(req, { d => true })?
+        let m = Llm.complete(req, { _d => true })?
         assert m.tool_calls.len() == 2
         assert m.tool_calls[0].name == "read"
         assert m.tool_calls[0].args == r#"{"path":"a.blood"}"#
@@ -44,7 +44,7 @@ test "a non-2xx body fails with Status" {
     let req = ChatRequest { messages: [], tools: [] }
     provide { Transport.Refuse(500, "boom"), Llm.OpenAi(t_cfg()) } {
         let got = try {
-            let _ok = Llm.complete(req, { d => true })?
+            let _ok = Llm.complete(req, { _d => true })?
             LlmError.Api { detail: "unexpected success" }
         } catch { e => e }
         assert got == LlmError.Status { code: 500, body: "boom" }

@@ -26,9 +26,10 @@ pub service Transport {
     fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError }
 }
 
-/// Talks to the network through `pkg/http`. `config` decides cleartext and private-address policy.
-pub layer Transport.Live(config: http.StreamConfig): Transport
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+/// Talks to the network through `pkg/http`. `config` decides cleartext and private-address policy;
+/// `cancel` aborts an open stream when the run is called off.
+pub layer Transport.Live(config: http.StreamConfig, cancel: std.tasks.CancelToken): Transport
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError } {
         let call = try {
             http.ClientRequest.post(req.url)
@@ -40,18 +41,18 @@ pub layer Transport.Live(config: http.StreamConfig): Transport
             e => fail TransportError { detail: "invalid header" },
         }
         let stream = try {
-            http.HttpStream.open(call, config)?
+            http.HttpStream.open_with_cancel(call, config, cancel)?
         } catch {
             e => fail TransportError { detail: http.ClientError.describe(e) },
         }
         defer http.HttpStream.close(move stream)
         let status = http.HttpStream.status(stream).to_u64()
         if status < 200 || status > 299 {
-            let body = try { http.HttpStream.read_all_text(mut stream)? } catch { e => "" }
+            let body = try { http.HttpStream.read_all_text(mut stream)? } catch { e => http.ClientError.describe(e) }
             return SseOutcome { status, body }
         }
         try {
-            http.HttpStream.for_each_sse(mut stream, { ev => on_data(ev.data) })?
+            http.HttpStream.for_each_sse_with_cancel(mut stream, cancel, { ev => on_data(ev.data) })?
         } catch {
             e => fail TransportError { detail: http.ClientError.describe(e) },
         }

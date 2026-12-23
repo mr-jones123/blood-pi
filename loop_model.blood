@@ -1,0 +1,149 @@
+namespace blood_pi
+
+/// Where the loop stands: ready to ask the model, waiting for tool results, or finished.
+/// `phase`: 0 ready, 1 waiting, 2 finished.
+@derive(Eq, Hash, Copy)
+pub struct LoopState {
+    phase: u8
+    pending: u16
+    turns: u16
+}
+
+/// What can happen next in the loop.
+@derive(Eq, Hash, Copy)
+pub enum LoopAct {
+    /// The model answered with this many tool calls (zero ends the run).
+    Reply { calls: u16 }
+    /// One tool result landed.
+    ToolDone
+    /// The turn cap ended the run.
+    Stop
+}
+
+/// The loop's protocol as a pure machine: `max_turns` is its only configuration.
+@derive(Copy)
+pub struct LoopModel {
+    max_turns: u16
+}
+
+/// The same machine with one rule wrong: it accepts a tool result when none is pending.
+@derive(Copy)
+pub struct BrokenLoopModel {
+    max_turns: u16
+}
+
+pub fn act_name(a: LoopAct) -> str {
+    match a {
+        .Reply { calls } => "reply ${calls}",
+        .ToolDone => "tool done",
+        .Stop => "stop",
+    }
+}
+
+pub fn loop_actions(m: LoopModel, s: LoopState, mut out: Vec<LoopAct>) {
+    if s.phase == 0 {
+        if s.turns >= m.max_turns {
+            out.push(.Stop)
+        } else {
+            out.push(.Reply { calls: 0 })
+            out.push(.Reply { calls: 1 })
+            out.push(.Reply { calls: 2 })
+        }
+    } else if s.phase == 1 {
+        out.push(.ToolDone)
+    }
+}
+
+pub fn loop_step(m: LoopModel, s: LoopState, a: LoopAct) -> Option<LoopState> {
+    match a {
+        .Reply { calls } => {
+            if s.phase != 0 || s.turns >= m.max_turns { return .None }
+            let next_turns = s.turns + 1
+            if calls == 0 { .Some(LoopState { phase: 2, pending: 0, turns: next_turns }) }
+            else { .Some(LoopState { phase: 1, pending: calls, turns: next_turns }) }
+        }
+        .ToolDone => {
+            if s.phase != 1 || s.pending == 0 { return .None }
+            let left = s.pending - 1
+            if left == 0 { .Some(LoopState { phase: 0, pending: 0, turns: s.turns }) }
+            else { .Some(LoopState { phase: 1, pending: left, turns: s.turns }) }
+        }
+        .Stop => {
+            if s.phase != 0 || s.turns < m.max_turns { return .None }
+            .Some(LoopState { phase: 2, pending: 0, turns: s.turns })
+        }
+    }
+}
+
+impl verify.Named<LoopAct> for LoopModel {
+    fn action_name(_m: Self, a: LoopAct) -> str { act_name(a) }
+}
+
+impl verify.Named<LoopAct> for BrokenLoopModel {
+    fn action_name(_m: Self, a: LoopAct) -> str { act_name(a) }
+}
+
+pub fn loop_init(_m: LoopModel, mut out: Vec<LoopState>) {
+    out.push(LoopState { phase: 0, pending: 0, turns: 0 })
+}
+
+pub fn loop_check(m: LoopModel, s: LoopState, mut broken: Vec<verify.FailureId>) {
+    if s.phase == 1 && s.pending == 0 {
+        broken.push(verify.FailureId.in_suite("loop", "loop", verify.FailureKind.Custom("awaiting-tools-with-none-pending")))
+    }
+    if s.phase == 2 && s.pending > 0 {
+        broken.push(verify.FailureId.in_suite("loop", "loop", verify.FailureKind.Custom("finished-with-pending-tools")))
+    }
+    if s.turns > m.max_turns {
+        broken.push(verify.FailureId.in_suite("loop", "loop", verify.FailureKind.Custom("turns-past-cap")))
+    }
+}
+
+impl verify.Model<LoopState, LoopAct> for LoopModel {
+    fn init(m: Self, mut out: Vec<LoopState>) { loop_init(m, mut out) }
+    fn actions(m: Self, s: LoopState, mut out: Vec<LoopAct>) { loop_actions(m, s, mut out) }
+    fn step(m: Self, s: LoopState, a: LoopAct) -> Option<LoopState> { loop_step(m, s, a) }
+    fn check(m: Self, s: LoopState, mut broken: Vec<verify.FailureId>) { loop_check(m, s, mut broken) }
+}
+
+pub fn broken_actions(_m: BrokenLoopModel, s: LoopState, mut out: Vec<LoopAct>) {
+    if s.phase == 0 {
+        out.push(.Reply { calls: 0 })
+        out.push(.Reply { calls: 1 })
+    } else if s.phase == 1 {
+        out.push(.ToolDone)
+        out.push(.ToolDone)
+    }
+}
+
+pub fn broken_step(s: LoopState, a: LoopAct) -> Option<LoopState> {
+    match a {
+        .Reply { calls } => {
+            if s.phase != 0 { return .None }
+            if calls == 0 { .Some(LoopState { phase: 2, pending: 0, turns: s.turns }) }
+            else { .Some(LoopState { phase: 1, pending: calls - 1, turns: s.turns }) }
+        }
+        .ToolDone => {
+            if s.pending == 0 {
+                .Some(LoopState { phase: 1, pending: 0, turns: s.turns })
+            } else {
+                let left = s.pending - 1
+                if left == 0 { .Some(LoopState { phase: 0, pending: 0, turns: s.turns }) }
+                else { .Some(LoopState { phase: 1, pending: left, turns: s.turns }) }
+            }
+        }
+        .Stop => .None,
+    }
+}
+
+impl verify.Model<LoopState, LoopAct> for BrokenLoopModel {
+    fn init(_m: Self, mut out: Vec<LoopState>) { out.push(LoopState { phase: 0, pending: 0, turns: 0 }) }
+    fn actions(m: Self, s: LoopState, mut out: Vec<LoopAct>) { broken_actions(m, s, mut out) }
+    fn step(_m: Self, s: LoopState, a: LoopAct) -> Option<LoopState> { broken_step(s, a) }
+    fn check(m: Self, s: LoopState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == 1 && s.pending == 0 {
+            broken.push(verify.FailureId.in_suite("loop", "loop", verify.FailureKind.Custom("awaiting-tools-with-none-pending")))
+        }
+        let _ = m
+    }
+}

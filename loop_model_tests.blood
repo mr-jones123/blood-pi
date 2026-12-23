@@ -1,0 +1,21 @@
+namespace blood_pi
+
+test "the loop protocol proves: never awaiting tools with none pending, never past the cap" {
+    let found = verify.spec<LoopModel, LoopState, LoopAct>(LoopModel { max_turns: 3 }).try_explore(.{ name: "loop" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states > 0
+        assert edges > states
+        assert depth > 0
+    } else {
+        assert false
+    }
+}
+
+test "a loop that accepts a tool result with none pending is refuted" {
+    let found = verify.spec<BrokenLoopModel, LoopState, LoopAct>(BrokenLoopModel { max_turns: 3 }).try_explore(.{ name: "loop" })
+    if found.verdict is verify.Proof.Violated { detail, .. } {
+        assert detail.contains("awaiting-tools-with-none-pending")
+    } else {
+        assert false
+    }
+}

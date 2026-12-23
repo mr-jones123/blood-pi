@@ -99,8 +99,12 @@ pub fn Assembler.api_error(a: Assembler) -> Option<str> {
 }
 
 priv fn ensure_call(mut a: Assembler, index: u64) -> u64 {
-    while a.calls.len() <= index {
-        a.calls.push(ToolCall { id: "", name: "", args: "" })
+    let need = index + 1
+    if a.calls.len() < need {
+        a.calls.reserve(need - a.calls.len())
+        while a.calls.len() < need {
+            a.calls.push(ToolCall { id: "", name: "", args: "" })
+        }
     }
     index
 }

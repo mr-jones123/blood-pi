@@ -1,5 +1,11 @@
 namespace blood_pi
 
+/// How long one tool call may run.
+const TOOL_SECONDS: i64 = 60
+
+/// The most bytes of tool output that enter the transcript.
+const MAX_RESULT: u64 = 8000
+
 /// How one run ended: the model's last text, how many turns it took, and why it stopped.
 @derive(Eq, Show)
 pub struct RunOutcome {
@@ -16,7 +22,7 @@ pub fn run_agent(
     max_turns: u64,
     root: str,
     on_event: |Event| -> bool,
-) -> RunOutcome needs { Llm, Tools } fails { LlmError } {
+) -> RunOutcome needs { Llm, Tools, std.tasks.Tasks } fails { LlmError } {
     let turn: u64 = 0
     let last_text: str = ""
     while turn < max_turns {
@@ -30,9 +36,7 @@ pub fn run_agent(
         }
         for c in msg.tool_calls {
             let _ = on_event(Event.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
-            let outcome = try {
-                Tools.call(c.clone(), root)?
-            } catch { e => ToolOutcome { text: e.detail.clone(), ok: false } }
+            let outcome = call_tool(c, root)
             let _ = on_event(Event.ToolResult {
                 id: c.id.clone(),
                 name: c.name.clone(),
@@ -49,6 +53,33 @@ pub fn run_agent(
     }
     let _ = on_event(Event.Done { turns: turn, text: last_text.clone(), stop: "max_turns" })
     RunOutcome { text: last_text, turns: turn, stop: "max_turns" }
+}
+
+/// One tool call, bounded in time by TOOL_SECONDS and in size by MAX_RESULT.
+priv fn call_tool(c: ToolCall, root: str) -> ToolOutcome needs { Tools, std.tasks.Tasks } {
+    call_tool_for(c, root, TOOL_SECONDS)
+}
+
+/// `call_tool` with an explicit time limit, so tests can use a short one.
+priv fn call_tool_for(c: ToolCall, root: str, seconds: i64) -> ToolOutcome needs { Tools, std.tasks.Tasks } {
+    let raw = try {
+        with_timeout(std.time.seconds(seconds)) {
+            Tools.call(c.clone(), root)?
+        }
+    } catch {
+        ToolError { detail } => ToolOutcome { text: detail.clone(), ok: false },
+        std.tasks.Timeout { .. } => ToolOutcome { text: "tool timed out after ${seconds}s", ok: false },
+    }
+    ToolOutcome { text: clip_result(raw.text), ok: raw.ok }
+}
+
+/// `s` clipped to MAX_RESULT bytes on a character boundary.
+priv fn clip_result(s: str) -> str {
+    if s.len() <= MAX_RESULT { return s.clone() }
+    let b = s.floor_char_boundary(MAX_RESULT)
+    let out = s[0..b].clone()
+    out.push("\n... (truncated)")
+    out
 }
 
 /// Turns a stream delta into an event: text deltas stream out, everything else is silent here.

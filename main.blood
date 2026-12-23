@@ -56,31 +56,82 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         say_err("bpi: unknown subcommand `${args.command}`")
         return 2
     }
+    let source = std.tasks.CancelSource.new()
+    let tok = source.token()
     let stream_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true }
     let oc = OpenAiConfig {
         base_url: args.base_url.clone(),
         api_key: args.api_key.clone(),
         model: args.model.clone(),
     }
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Transport.Live(stream_cfg), Llm.OpenAi(oc), Tools.Local } {
-        let messages = try { load_session(args.session)? } catch {
-            std.json.Bad { .. } => { say_err("bpi: session file is not a JSONL transcript"); return 1 },
-        }
-        messages.push(Message.User { text: args.prompt.clone() })
-        let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs() }
-        let outcome = try {
-            run_agent(mut messages, specs, args.max_turns, args.root, { ev => { emit(ev); true } })?
-        } catch {
-            e => { say_err(llm_error_text(e)); return 1 },
-        }
-        if args.session.len() > 0 {
-            try { save_session(args.session, messages.clone())? } catch {
-                std.sys.IoError { .. } => say_err("bpi: could not write the session file"),
-            }
-        }
-        if outcome.stop == "max_turns" {
-            say_err("bpi: stopped at ${outcome.turns} turns")
-        }
-        0
+    let code: u8 = provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        Transport.Live(stream_cfg, tok),
+        Llm.OpenAi(oc),
+        Tools.Local,
+    } {
+        run_logged(args, tok)
     }
+    std.tasks.CancelSource.close(move source)
+    code
+}
+
+/// Runs one prompt with a signal watcher: SIGINT or SIGTERM cancels the open stream.
+priv fn run_logged(args: Args, tok: std.tasks.CancelToken) -> u8
+    needs { Llm, Tools, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
+    scope {
+        let watcher = fork { watch_and_cancel(tok) }
+        let code = run_once(args)
+        // The watcher polls every 100 ms; cancelling the token ends its loop, then we join it.
+        std.tasks.CancelToken.cancel(tok)
+        std.tasks.Task.join_ok(move watcher)
+        code
+    }
+}
+
+/// Waits for SIGINT or SIGTERM in 100 ms slices and cancels the run's token.
+/// A slice, not an endless wait: a blocked `Signals.wait` is not woken by cancellation.
+priv fn watch_and_cancel(tok: std.tasks.CancelToken) needs { std.sys.Signals, std.tasks.Tasks } {
+    let w = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => return }
+    while !std.tasks.CancelToken.is_cancelled(tok) {
+        if (std.sys.Signals.wait(w, .Some(100_000_000)) ?? .None) is .Some(_) {
+            std.tasks.CancelToken.cancel(tok)
+            break
+        }
+    }
+    std.sys.SignalWatcher.close(move w) ?? ()
+}
+
+/// Loads the session, runs the loop, writes events and saves the session.
+priv fn run_once(args: Args) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let messages = try { load_session(args.session)? } catch {
+        std.json.Bad { .. } => {
+            emit(Event.Error { message: "bpi: session file is not a JSONL transcript" })
+            return 1
+        },
+    }
+    if args.prompt.len() > 0 {
+        messages.push(Message.User { text: args.prompt.clone() })
+    }
+    let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs() }
+    let outcome = try {
+        run_agent(mut messages, specs, args.max_turns, args.root, { ev => { emit(ev); true } })?
+    } catch {
+        e => {
+            emit(Event.Error { message: llm_error_text(e) })
+            return 1
+        },
+    }
+    if args.session.len() > 0 {
+        try { save_session(args.session, messages)? } catch {
+            std.sys.IoError { .. } => say_err("bpi: could not write the session file"),
+        }
+    }
+    if outcome.stop == "max_turns" {
+        say_err("bpi: stopped at ${outcome.turns} turns")
+    }
+    0
 }
