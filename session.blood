@@ -1,0 +1,25 @@
+namespace blood_pi
+
+/// Writes the transcript as JSON lines, one message per line.
+pub fn save_session(path: str, messages: Vec<Message>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for m in messages {
+        out.push(std.json.encode(m.clone()))
+        out.push("\n")
+    }
+    std.sys.write_text(path, out)?
+}
+
+/// Reads a transcript back. A missing or unreadable file is an empty transcript.
+pub fn load_session(path: str) -> Vec<Message> needs { std.sys.Fs } fails { std.json.Bad } {
+    let messages: Vec<Message> = []
+    if path.len() == 0 { return messages }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            messages.push(std.json.decode<Message>(trimmed)?)
+        }
+    }
+    messages
+}

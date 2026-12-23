@@ -86,10 +86,16 @@ pub fn decode_chunk(data: [u8]) -> Vec<Delta> fails { std.json.Bad } {
 pub struct Assembler {
     text: str
     calls: Vec<ToolCall>
+    api_error: Option<str>
 }
 
 pub fn Assembler.new() -> Assembler {
-    Assembler { text: "", calls: [] }
+    Assembler { text: "", calls: [], api_error: .None }
+}
+
+/// The error object the stream sent instead of a message, if any.
+pub fn Assembler.api_error(a: Assembler) -> Option<str> {
+    a.api_error.clone()
 }
 
 priv fn ensure_call(mut a: Assembler, index: u64) -> u64 {
@@ -111,8 +117,8 @@ pub fn Assembler.push(mut a: Assembler, move d: Delta) {
             let i = ensure_call(mut a, index)
             a.calls[i].args.push(args)
         }
+        .Error(detail) => a.api_error = .Some(detail),
         .Finish(_) => (),
-        .Error(_) => (),
         .Done => (),
     }
 }
@@ -132,4 +138,151 @@ pub fn bench_decode_chunk(mut b: std.perf.Bencher) -> u64 {
         acc = acc.wrapping_add(out.len())
     }
     acc
+}
+
+
+/// Where an OpenAI-compatible endpoint lives and who we are to it.
+@derive(Eq, Show)
+pub struct OpenAiConfig {
+    base_url: str
+    api_key: str
+    model: str
+    max_tokens: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct WireFunctionDef {
+    name: str
+    description: str
+    @std.Json(raw)
+    parameters: str
+}
+
+@derive(std.Json)
+priv struct WireTool {
+    @std.Json(rename: "type")
+    kind: str
+    function: WireFunctionDef
+}
+
+@derive(std.Json)
+priv struct WireCallArgs {
+    name: str
+    arguments: str
+}
+
+@derive(std.Json)
+priv struct WireCall {
+    id: str
+    @std.Json(rename: "type")
+    kind: str
+    function: WireCallArgs
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    role: str
+    @std.Json(omit_empty: true)
+    content: str = ""
+    @std.Json(omit_empty: true)
+    tool_calls: Vec<WireCall> = []
+    @std.Json(omit_empty: true)
+    tool_call_id: str = ""
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    model: str
+    messages: Vec<WireMessage>
+    @std.Json(omit_empty: true)
+    tools: Vec<WireTool> = []
+    stream: bool = true
+    @std.Json(omit_empty: true)
+    max_tokens: Option<u64> = .None
+}
+
+priv fn wire_message(m: Message) -> WireMessage {
+    match m {
+        .System { text } => WireMessage { role: "system", content: text.clone() },
+        .User { text } => WireMessage { role: "user", content: text.clone() },
+        .Assistant { message } => {
+            let calls: Vec<WireCall> = []
+            for c in message.tool_calls {
+                calls.push(WireCall {
+                    id: c.id.clone(),
+                    kind: "function",
+                    function: WireCallArgs { name: c.name.clone(), arguments: c.args.clone() },
+                })
+            }
+            WireMessage { role: "assistant", content: message.text.clone(), tool_calls: calls }
+        }
+        .ToolResult { call_id, text, .. } => WireMessage {
+            role: "tool",
+            content: text.clone(),
+            tool_call_id: call_id.clone(),
+        },
+    }
+}
+
+priv fn wire_tool(t: ToolSpec) -> WireTool {
+    WireTool {
+        kind: "function",
+        function: WireFunctionDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: t.parameters.clone(),
+        },
+    }
+}
+
+/// The JSON body of a streaming `/chat/completions` request.
+pub fn request_json(config: OpenAiConfig, req: ChatRequest) -> str {
+    let messages: Vec<WireMessage> = []
+    for m in req.messages { messages.push(wire_message(m)) }
+    let tools: Vec<WireTool> = []
+    for t in req.tools { tools.push(wire_tool(t)) }
+    let wire = WireRequest {
+        model: config.model.clone(),
+        messages,
+        tools,
+        stream: true,
+        max_tokens: config.max_tokens,
+    }
+    std.json.encode(wire)
+}
+
+/// Decodes one SSE payload, forwards each delta, and folds it into `a`.
+priv fn on_chunk(data: str, mut a: Assembler, on_delta: |Delta| -> bool) -> bool {
+    let ds = decode_chunk(std.bytes.of_str(data)) ?? []
+    let keep = true
+    for d in move ds {
+        let go = on_delta(d)
+        a.push(move d)
+        if !go { keep = false }
+    }
+    keep
+}
+
+/// The live provider: OpenAI-compatible chat completions over SSE.
+pub layer Llm.OpenAi(config: OpenAiConfig): Llm needs { Transport } {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError } {
+        let body = request_json(config, req)
+        let url = "${config.base_url}/chat/completions"
+        let a = Assembler.new()
+        let outcome = try {
+            Transport.post_sse(
+                SseRequest { url, bearer: config.api_key.clone(), body },
+                { data => on_chunk(data, mut a, on_delta) },
+            )?
+        } catch {
+            TransportError { detail } => fail LlmError.Transport { detail },
+        }
+        if outcome.status < 200 || outcome.status > 299 {
+            fail LlmError.Status { code: outcome.status, body: outcome.body }
+        }
+        if Assembler.api_error(a) is .Some(detail) {
+            fail LlmError.Api { detail }
+        }
+        a.finish()
+    }
 }

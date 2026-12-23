@@ -1,0 +1,98 @@
+namespace blood_pi
+
+priv fn t_cfg() -> OpenAiConfig {
+    OpenAiConfig { base_url: "http://localhost:11434/v1", api_key: "ollama", model: "qwen3.5-9b-64k" }
+}
+
+priv fn t_sse(line: str) -> str { "data: ${line}\n\n" }
+
+priv fn t_sse_all(parts: Vec<str>) -> str {
+    let out = ""
+    for p in parts { out.push(p.clone()) }
+    out
+}
+
+test "a replayed SSE body assembles the assistant text" {
+    let sse = t_sse_all([
+        t_sse(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}"#),
+        t_sse(r#"{"choices":[{"index":0,"delta":{"content":" there"},"finish_reason":"stop"}]}"#),
+        t_sse("[DONE]"),
+    ])
+    let req = ChatRequest { messages: [Message.User { text: "hello" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.OpenAi(t_cfg()) } {
+        let seen: u64 = 0
+        let m = Llm.complete(req, { d => if d is .Text(_) { seen += 1 }; true })?
+        assert m.text == "Hi there"
+        assert seen == 2
+    }
+}
+
+test "a replayed tool call keeps its id, name and arguments" {
+    let sse = t_sse_all([t_sse(CALL_1), t_sse(CALL_2), t_sse(CALL_3), t_sse("[DONE]")])
+    let req = ChatRequest { messages: [Message.User { text: "look" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.OpenAi(t_cfg()) } {
+        let m = Llm.complete(req, { d => true })?
+        assert m.tool_calls.len() == 2
+        assert m.tool_calls[0].name == "read"
+        assert m.tool_calls[0].args == r#"{"path":"a.blood"}"#
+        assert m.tool_calls[1].name == "grep"
+        assert m.tool_calls[1].args == r#"{"pattern":"x"}"#
+    }
+}
+
+test "a non-2xx body fails with Status" {
+    let req = ChatRequest { messages: [], tools: [] }
+    provide { Transport.Refuse(500, "boom"), Llm.OpenAi(t_cfg()) } {
+        let got = try {
+            let _ok = Llm.complete(req, { d => true })?
+            LlmError.Api { detail: "unexpected success" }
+        } catch { e => e }
+        assert got == LlmError.Status { code: 500, body: "boom" }
+    }
+}
+
+test "the request body carries role, content, tools and raw schema" {
+    let cfg = t_cfg()
+    let tools: Vec<ToolSpec> = [ToolSpec {
+        name: "read",
+        description: "read a file",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+    }]
+    let req = ChatRequest {
+        messages: [
+            Message.System { text: "you are bpi" },
+            Message.User { text: "hi" },
+            Message.Assistant { message: AssistantMessage { text: "", tool_calls: [ToolCall { id: "c1", name: "read", args: r#"{"path":"a"}"# }] } },
+            Message.ToolResult { call_id: "c1", name: "read", text: "contents" },
+        ],
+        tools,
+    }
+    let body = request_json(cfg, req)
+    dbg(body.clone())
+    assert body.contains(r#""role":"system","content":"you are bpi""#)
+    assert body.contains(r#""role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]"#)
+    assert body.contains(r#""role":"tool","content":"contents","tool_call_id":"c1""#)
+    assert body.contains(r#""type":"function","function":{"name":"read","description":"read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}"#)
+    assert body.contains(r#""stream":true"#)
+}
+
+test "any split of an SSE fixture decodes to the same message" (seed: u64, mut t: std.Tape) {
+    let sse = t_sse_all([t_sse(CALL_1), t_sse(CALL_2), t_sse(CALL_3), t_sse("[DONE]")])
+    let src = std.bytes.Bytes.new()
+    src.push_str(sse)
+    let n = src.len()
+    let cut = t.pick(n)
+    let parts: Vec<str> = []
+    let parser = http.SseParser.new()
+    let _ = http.SseParser.feed(mut parser, src, 0, cut, { ev => { parts.push(ev.data.clone()); true } })?
+    let _ = http.SseParser.feed(mut parser, src, cut, n, { ev => { parts.push(ev.data.clone()); true } })?
+    let a = Assembler.new()
+    for p in move parts {
+        let ds = decode_chunk(std.bytes.of_str(p)) ?? []
+        for d in move ds { a.push(move d) }
+    }
+    let m = a.finish()
+    assert m.tool_calls.len() == 2
+    assert m.tool_calls[0].args == r#"{"path":"a.blood"}"#
+    assert m.tool_calls[1].args == r#"{"pattern":"x"}"#
+}

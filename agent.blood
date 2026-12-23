@@ -1,0 +1,60 @@
+namespace blood_pi
+
+/// How one run ended: the model's last text, how many turns it took, and why it stopped.
+@derive(Eq, Show)
+pub struct RunOutcome {
+    text: str
+    turns: u64
+    stop: str
+}
+
+/// The loop: ask the model, run the tools it asks for, repeat until it answers with no calls.
+/// `on_event` streams events out; return `false` to stop the run early.
+pub fn run_agent(
+    mut messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    max_turns: u64,
+    root: str,
+    on_event: |Event| -> bool,
+) -> RunOutcome needs { Llm, Tools } fails { LlmError } {
+    let turn: u64 = 0
+    let last_text: str = ""
+    while turn < max_turns {
+        turn += 1
+        let req = ChatRequest { messages: messages.clone(), tools: tools.clone() }
+        let msg = Llm.complete(req, { d => on_delta(d, on_event) })?
+        messages.push(Message.Assistant { message: msg.clone() })
+        if msg.tool_calls.len() == 0 {
+            let _ = on_event(Event.Done { turns: turn, text: msg.text.clone(), stop: "done" })
+            return RunOutcome { text: msg.text, turns: turn, stop: "done" }
+        }
+        for c in msg.tool_calls {
+            let _ = on_event(Event.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
+            let outcome = try {
+                Tools.call(c.clone(), root)?
+            } catch { e => ToolOutcome { text: e.detail.clone(), ok: false } }
+            let _ = on_event(Event.ToolResult {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                text: outcome.text.clone(),
+                ok: outcome.ok,
+            })
+            messages.push(Message.ToolResult {
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                text: outcome.text.clone(),
+            })
+        }
+        last_text = msg.text.clone()
+    }
+    let _ = on_event(Event.Done { turns: turn, text: last_text.clone(), stop: "max_turns" })
+    RunOutcome { text: last_text, turns: turn, stop: "max_turns" }
+}
+
+/// Turns a stream delta into an event: text deltas stream out, everything else is silent here.
+priv fn on_delta(d: Delta, on_event: |Event| -> bool) -> bool {
+    match d {
+        .Text(delta) => on_event(Event.Text { delta: delta.clone() }),
+        _ => true,
+    }
+}

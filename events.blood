@@ -1,0 +1,18 @@
+namespace blood_pi
+
+/// One line of the harness's JSONL event stream on stdout.
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Event {
+    Text { delta: str }
+    ToolCall { id: str, name: str, args: str }
+    ToolResult { id: str, name: str, text: str, ok: bool }
+    Done { turns: u64, text: str, stop: str }
+}
+
+/// One event as a JSON line, newline included.
+pub fn event_line(ev: Event) -> str {
+    let out = std.json.encode(ev)
+    out.push("\n")
+    out
+}

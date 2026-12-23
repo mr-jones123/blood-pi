@@ -1,13 +1,86 @@
 namespace blood_pi
 
-pub fn greet() -> str {
-    "hello from blood_pi\n"
+/// bpi: a headless coding-agent harness in one binary.
+@derive(cli.Command)
+@cli.Command(name: "bpi", about: "A headless coding-agent harness", version: "0.1.0")
+pub struct Args {
+    /// Subcommand: `run` (the default)
+    @cli.Command(positional: true, help: "Subcommand: run")
+    command: str = "run",
+    /// The prompt to send
+    @cli.Command(short: "p", help: "The prompt to send")
+    prompt: str = "",
+    /// OpenAI-compatible endpoint base URL
+    @cli.Command(help: "OpenAI-compatible endpoint base URL")
+    base_url: str = "http://localhost:11434/v1",
+    /// Model name
+    @cli.Command(help: "Model name")
+    model: str = "hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0",
+    /// Bearer token for the endpoint
+    @cli.Command(help: "Bearer token")
+    api_key: str = "ollama",
+    /// Session JSONL file to load and append to
+    @cli.Command(help: "Session JSONL file to load and append to")
+    session: str = "",
+    /// Maximum model turns
+    @cli.Command(help: "Maximum model turns")
+    max_turns: u64 = 8,
+    /// Working directory for tools
+    @cli.Command(help: "Working directory for tools")
+    root: str = ".",
+    /// Tools to offer: `all` or `none`
+    @cli.Command(help: "Tools to offer: all or none")
+    tools: str = "all",
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Writes one event as a JSON line to stdout.
+priv fn emit(ev: Event) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(event_line(ev)) ?? ()
 }
 
-test "greets" {
-    assert greet() == "hello from blood_pi\n"
+priv fn say_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn llm_error_text(e: LlmError) -> str {
+    match e {
+        .Transport { detail } => "bpi: transport failed: ${detail}",
+        .Status { code, body } => "bpi: endpoint answered ${code}: ${body}",
+        .Api { detail } => "bpi: endpoint error: ${detail}",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
+    if args.command != "run" {
+        say_err("bpi: unknown subcommand `${args.command}`")
+        return 2
+    }
+    let stream_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    let oc = OpenAiConfig {
+        base_url: args.base_url.clone(),
+        api_key: args.api_key.clone(),
+        model: args.model.clone(),
+    }
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Transport.Live(stream_cfg), Llm.OpenAi(oc), Tools.Local } {
+        let messages = try { load_session(args.session)? } catch {
+            std.json.Bad { .. } => { say_err("bpi: session file is not a JSONL transcript"); return 1 },
+        }
+        messages.push(Message.User { text: args.prompt.clone() })
+        let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs() }
+        let outcome = try {
+            run_agent(mut messages, specs, args.max_turns, args.root, { ev => { emit(ev); true } })?
+        } catch {
+            e => { say_err(llm_error_text(e)); return 1 },
+        }
+        if args.session.len() > 0 {
+            try { save_session(args.session, messages.clone())? } catch {
+                std.sys.IoError { .. } => say_err("bpi: could not write the session file"),
+            }
+        }
+        if outcome.stop == "max_turns" {
+            say_err("bpi: stopped at ${outcome.turns} turns")
+        }
+        0
+    }
 }

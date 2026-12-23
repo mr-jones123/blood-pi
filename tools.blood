@@ -1,0 +1,32 @@
+namespace blood_pi
+
+/// What a tool call answered: the text the model sees, and whether it worked.
+@derive(Eq, Show)
+pub struct ToolOutcome {
+    text: str
+    ok: bool
+}
+
+/// Why a tool could not run at all.
+@derive(Eq, Show)
+pub struct ToolError {
+    detail: str
+}
+
+/// The tool host: one call in, one text out.
+pub service Tools {
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError }
+}
+
+/// The tool menu sent with every request: names, descriptions, JSON Schema texts.
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let specs: Vec<ToolSpec> = []
+    specs
+}
+
+/// Answers tool calls from the local machine. The six tools live here.
+pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        fail ToolError { detail: "unknown tool ${call.name}" }
+    }
+}

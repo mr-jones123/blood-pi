@@ -1,7 +1,7 @@
 namespace blood_pi
 
 /// One tool call the model asked for, with its arguments still as JSON text.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ToolCall {
     id: str
     name: str
@@ -9,8 +9,48 @@ pub struct ToolCall {
 }
 
 /// What one assistant turn produced.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct AssistantMessage {
     text: str
     tool_calls: Vec<ToolCall>
+}
+
+
+/// A chat message in the transcript.
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "role", rename_all: "snake_case")
+pub enum Message {
+    System { text: str }
+    User { text: str }
+    Assistant { message: AssistantMessage }
+    ToolResult { call_id: str, name: str, text: str }
+}
+
+/// One tool the model may call: name, description, and a JSON Schema text for its arguments.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    name: str
+    description: str
+    parameters: str
+}
+
+/// One model request: the transcript and the tool menu. The layer knows which model it talks to.
+@derive(Eq, Show)
+pub struct ChatRequest {
+    messages: Vec<Message>
+    tools: Vec<ToolSpec>
+}
+
+/// Why a model call produced no answer.
+@derive(Eq, Show)
+pub enum LlmError {
+    Transport { detail: str }
+    Status { code: u64, body: str }
+    Api { detail: str }
+}
+
+/// The model as the loop sees it: one request, one answer, deltas as they arrive.
+/// Return `false` from `on_delta` to stop reading the stream early.
+pub service Llm {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError }
 }

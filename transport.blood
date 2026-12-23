@@ -1,0 +1,83 @@
+namespace blood_pi
+
+/// What a transport is asked to do: POST `body` to `url` and stream SSE `data:` payloads.
+@derive(Eq, Show)
+pub struct SseRequest {
+    url: str
+    bearer: str
+    body: str
+}
+
+/// How the exchange ended: the status, and the body when it was not a streamed 2xx.
+@derive(Eq, Show)
+pub struct SseOutcome {
+    status: u64
+    body: str
+}
+
+/// Why the exchange failed before a status arrived.
+@derive(Eq, Show)
+pub struct TransportError {
+    detail: str
+}
+
+/// A streaming HTTP POST that yields raw SSE `data:` payloads.
+pub service Transport {
+    fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError }
+}
+
+/// Talks to the network through `pkg/http`. `config` decides cleartext and private-address policy.
+pub layer Transport.Live(config: http.StreamConfig): Transport
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError } {
+        let call = try {
+            http.ClientRequest.post(req.url)
+                .with_header("content-type", "application/json")?
+                .with_header("accept", "text/event-stream")
+                .with_bearer(req.bearer)?
+                .with_json_body(req.body)
+        } catch {
+            e => fail TransportError { detail: "invalid header" },
+        }
+        let stream = try {
+            http.HttpStream.open(call, config)?
+        } catch {
+            e => fail TransportError { detail: http.ClientError.describe(e) },
+        }
+        defer http.HttpStream.close(move stream)
+        let status = http.HttpStream.status(stream).to_u64()
+        if status < 200 || status > 299 {
+            let body = try { http.HttpStream.read_all_text(mut stream)? } catch { e => "" }
+            return SseOutcome { status, body }
+        }
+        try {
+            http.HttpStream.for_each_sse(mut stream, { ev => on_data(ev.data) })?
+        } catch {
+            e => fail TransportError { detail: http.ClientError.describe(e) },
+        }
+        SseOutcome { status, body: "" }
+    }
+}
+
+/// Answers every request from a recorded SSE body. Used by tests and by offline replays.
+pub layer Transport.Replay(move sse: str): Transport {
+    fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError } {
+        let src = std.bytes.Bytes.new()
+        src.push_str(sse)
+        let n = src.len()
+        let parser = http.SseParser.new()
+        let _ = try {
+            http.SseParser.feed(mut parser, src, 0, n, { ev => on_data(ev.data) })?
+        } catch {
+            e => fail TransportError { detail: "bad sse fixture" },
+        }
+        SseOutcome { status: 200, body: "" }
+    }
+}
+
+/// Answers every request with one status and body and no stream. Used by tests for error paths.
+pub layer Transport.Refuse(code: u64, move body: str): Transport {
+    fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError } {
+        SseOutcome { status: code, body: body.clone() }
+    }
+}
