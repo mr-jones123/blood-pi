@@ -15,8 +15,14 @@ cd blood-pi
 blood check && blood test
 blood build blood_pi.main -o ./bpi
 
-# one prompt, events as JSON lines on stdout
+# one prompt, events as JSON lines on stdout (default provider: ollama)
 ./bpi run -p "create hello.blood that prints hi, run it, report the output" --root /tmp/work
+
+# DeepSeek: key from DEEPSEEK_API_KEY (or --api-key)
+./bpi run --provider deepseek -p "say hi in five words"
+./bpi run --provider deepseek --model deepseek-v4-pro -p "say hi in five words"
+
+bpi providers                     # the provider table
 
 # a session you can continue
 ./bpi run --session s.jsonl -p "first"
@@ -29,9 +35,16 @@ blood build blood_pi.main -o ./bpi
 ./bpi benchgrep --root /tmp/bpi-corpus -p TODO     # prints e.g. "34 ms hits=23"
 ```
 
-Defaults: `--base-url http://localhost:11434/v1` (ollama), `--model
-hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0`, `--api-key ollama`, `--max-turns 8`, `--root .`,
-`--tools all`, `--context full`. `--tools none` sends no tool menu.
+`--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
+table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty:
+
+| Provider | Base URL | Default model | Key |
+|---|---|---|---|
+| `ollama` | `http://localhost:11434/v1` | `hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0` | none |
+| `deepseek` | `https://api.deepseek.com` | `deepseek-flash` (also `deepseek-v4-pro`) | `DEEPSEEK_API_KEY` |
+
+Other defaults: `--max-turns 8`, `--root .`, `--tools all`, `--context full`; `--tools none`
+sends no tool menu. A missing key or an unknown provider exits 2 with a message naming what to set.
 
 `grep` needs `bgrep` 0.1.9 on `PATH` (`~/.local/bin/bgrep` here; `brew install
 anomalyco/tap/bgrep`) or `BPI_GREP_BIN=/path/to/bgrep`. It is the only grep backend; a missing
@@ -64,6 +77,7 @@ flowchart LR
 
 ```json
 {"type":"text","delta":"Hi"}
+{"type":"reasoning","delta":"We need"}          <- DeepSeek reasoning_content, streamed only
 {"type":"tool_call","id":"c1","name":"read","args":"{\"path\":\"a.txt\"}"}
 {"type":"tool_result","id":"c1","name":"read","text":"...","ok":true}
 {"type":"error","message":"bpi: endpoint answered 500: ..."}
@@ -106,7 +120,8 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/main.blood` | `Command { Run(RunArgs), Benchgrep(BenchArgs) }` CLI, service wiring, `run_with_tools`, `run_once`, `spawn_repl`, `bench_grep` |
 | `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message`, `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON, layer `Llm.OpenAi` |
-| `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse` |
+| `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
+| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines` |
 | `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
 | `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
 | `src/tools.blood` | `service Tools`, `local_call`, the six tools, tool schemas |
@@ -142,15 +157,17 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   `Tools.Console` (the `repl` host) holds a linear interpreter in a `Mutex` that is not
   `Portable + Shareable`. `bash` enforces its own `timeout_ms`; the cancel token is wired into
   `Transport.Live` but nothing cancels it yet.
-- **Fetching a URL over https** is wired (`http.tls.Live`) but only cleartext localhost was
-  exercised; Blood's TLS is pre-alpha and unaudited.
+- **https** is exercised against `https://api.deepseek.com` through `http.tls.Live` (streaming,
+  tool calls, reasoning deltas). Blood's TLS is pre-alpha and unaudited; nothing else over TLS
+  was tested. Only two providers exist: `ollama` and `deepseek`. No Anthropic Messages adapter,
+  no logins, no OAuth.
 - **`grep` is `bgrep` only** (100 hits, 6000 bytes, no `-i`/`-F`/glob flags yet).
 - **`--context repl` blob handles** are unit-tested (`blob_1` set and read back); no live run
   has crossed the 2000-byte threshold yet. `llm()` sub-calls get no tools and no further repl.
 - **Not checked:** Windows, WASM, a head-to-head against pi on the same model, multi-GB trees,
   cold page caches.
-- Default model is a local 1.7B GGUF through ollama; the harness makes no attempt to pick a
-  provider or model for you.
+- The default provider is ollama with a local 1.7B GGUF; nothing picks a provider or model for
+  you, and `reasoning` deltas are streamed but never stored in the transcript or session.
 
 ## Research notes
 

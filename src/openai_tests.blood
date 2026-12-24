@@ -115,3 +115,14 @@ test "decoding a hundred chunks in a row allocates nothing" {
     }
     assert std.perf.heap_allocs() == before
 }
+
+test "a reasoning_content delta decodes to a Reasoning delta" {
+    let ds = t_decode(r#"{"choices":[{"index":0,"delta":{"content":null,"reasoning_content":"We need"},"finish_reason":null}]}"#)?
+    assert ds.len() == 1
+    assert ds[0] == Delta.Reasoning("We need")
+}
+
+test "an empty reasoning_content yields no delta" {
+    let ds = t_decode(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""},"finish_reason":null}]}"#)?
+    assert ds.len() == 0
+}

@@ -137,3 +137,7 @@ test "resuming a transcript appends to it instead of starting over" {
     assert second.text == "all done"
     assert messages.len() == before + 4
 }
+
+test "a reasoning event encodes with its delta" {
+    assert event_line(Event.Reasoning { delta: "hmm" }) == "{\"type\":\"reasoning\",\"delta\":\"hmm\"}\n"
+}

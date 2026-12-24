@@ -4,6 +4,7 @@ namespace blood_pi
 @derive(Eq, Show)
 pub enum Delta {
     Text(str)
+    Reasoning(str)
     ToolStart { index: u64, id: str, name: str }
     ToolArgs { index: u64, args: str }
     Finish(str)
@@ -48,6 +49,11 @@ pub fn decode_chunk_into(data: [u8], mut out: Vec<Delta>) fails { std.json.Bad }
         if delta.get_field("content")? is .Some(content) {
             if str_of(content)? is .Some(text) {
                 if text.len() > 0 { out.push(Delta.Text(text)) }
+            }
+        }
+        if delta.get_field("reasoning_content")? is .Some(reasoning) {
+            if str_of(reasoning)? is .Some(thought) {
+                if thought.len() > 0 { out.push(Delta.Reasoning(thought)) }
             }
         }
         if delta.get_field("tool_calls")? is .Some(calls) {
@@ -121,6 +127,7 @@ pub fn Assembler.push(mut a: Assembler, move d: Delta) {
             let i = ensure_call(mut a, index)
             a.calls[i].args.push(args)
         }
+        .Reasoning(_) => (),
         .Error(detail) => a.api_error = .Some(detail),
         .Finish(_) => (),
         .Done => (),

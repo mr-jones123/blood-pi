@@ -5,6 +5,7 @@ namespace blood_pi
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Event {
     Text { delta: str }
+    Reasoning { delta: str }
     ToolCall { id: str, name: str, args: str }
     ToolResult { id: str, name: str, text: str, ok: bool }
     Error { message: str }

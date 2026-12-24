@@ -77,6 +77,7 @@ priv fn clip_result(s: str) -> str {
 priv fn on_delta(d: Delta, on_event: |Event| -> bool) -> bool {
     match d {
         .Text(delta) => on_event(Event.Text { delta: delta.clone() }),
+        .Reasoning(delta) => on_event(Event.Reasoning { delta: delta.clone() }),
         _ => true,
     }
 }

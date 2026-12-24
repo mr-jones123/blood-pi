@@ -32,11 +32,11 @@ pub layer Transport.Live(config: http.StreamConfig, cancel: std.tasks.CancelToke
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
     fn post_sse(move req: SseRequest, on_data: |str| -> bool) -> SseOutcome fails { TransportError } {
         let call = try {
-            http.ClientRequest.post(req.url)
+            let request = http.ClientRequest.post(req.url)
                 .with_header("content-type", "application/json")?
-                .with_header("accept", "text/event-stream")
-                .with_bearer(req.bearer)?
-                .with_json_body(req.body)
+                .with_header("accept", "text/event-stream")?
+            let authorized = if req.bearer.len() > 0 { request.with_bearer(req.bearer)? } else { request }
+            authorized.with_json_body(req.body)
         } catch {
             e => fail TransportError { detail: "invalid header" },
         }

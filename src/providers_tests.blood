@@ -1,0 +1,47 @@
+namespace blood_pi
+
+test "deepseek is in the provider table with its endpoint, model and key env" {
+    let p = provider_named("deepseek") ?? Provider { name: "", base_url: "", model: "", key_env: "" }
+    assert p.name == "deepseek"
+    assert p.base_url == "https://api.deepseek.com"
+    assert p.model == "deepseek-flash"
+    assert p.key_env == "DEEPSEEK_API_KEY"
+    assert provider_named("nope") is .None
+}
+
+test "flags override the provider and an empty flag takes the provider's value" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DEEPSEEK_API_KEY", "sk-test")])?) } {
+        let ep = resolve_endpoint("deepseek", "", "", "")?
+        assert ep.base_url == "https://api.deepseek.com"
+        assert ep.model == "deepseek-flash"
+        assert ep.api_key == "sk-test"
+        let over = resolve_endpoint("deepseek", "https://proxy.local/v1", "deepseek-v4-pro", "sk-flag")?
+        assert over.base_url == "https://proxy.local/v1"
+        assert over.model == "deepseek-v4-pro"
+        assert over.api_key == "sk-flag"
+    }
+}
+
+test "a missing key names the environment variable, and an unknown provider names the table" {
+    provide { std.sys.Env.Empty } {
+        let got = try {
+            let _ep = resolve_endpoint("deepseek", "", "", "")?
+            ProviderError { detail: "no failure" }
+        } catch { e => e }
+        assert got.detail == "deepseek needs a key: set DEEPSEEK_API_KEY or pass --api-key"
+        let unknown = try {
+            let _ep = resolve_endpoint("nope", "", "", "")?
+            ProviderError { detail: "no failure" }
+        } catch { e => e }
+        assert unknown.detail == "unknown provider `nope`; `bpi providers` lists them"
+    }
+}
+
+test "a provider without a key env resolves with an empty key" {
+    provide { std.sys.Env.Empty } {
+        let ep = resolve_endpoint("ollama", "", "", "")?
+        assert ep.base_url == "http://localhost:11434/v1"
+        assert ep.api_key == ""
+        assert ep.model.contains("makora-dreamer")
+    }
+}

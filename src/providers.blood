@@ -1,0 +1,81 @@
+namespace blood_pi
+
+/// One named model provider: an OpenAI-compatible endpoint, the model to use by default, and
+/// the environment variable that holds its API key (empty when it needs none).
+@derive(Eq, Show)
+pub struct Provider {
+    name: str
+    base_url: str
+    model: str
+    key_env: str
+}
+
+/// Why a provider could not be resolved for a run.
+@derive(Eq, Show)
+pub struct ProviderError {
+    detail: str
+}
+
+/// Every provider bpi knows, in the order `bpi providers` prints them.
+pub fn providers() -> Vec<Provider> {
+    let list: Vec<Provider> = []
+    list.push(Provider {
+        name: "ollama",
+        base_url: "http://localhost:11434/v1",
+        model: "hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0",
+        key_env: "",
+    })
+    list.push(Provider {
+        name: "deepseek",
+        base_url: "https://api.deepseek.com",
+        model: "deepseek-flash",
+        key_env: "DEEPSEEK_API_KEY",
+    })
+    list
+}
+
+/// The provider called `name`, if bpi knows it.
+pub fn provider_named(name: str) -> Option<Provider> {
+    let list = providers()
+    for p in move list {
+        if p.name == name { return .Some(p) }
+    }
+    .None
+}
+
+/// Where one run talks and what model it calls.
+@derive(Eq, Show)
+pub struct Endpoint {
+    base_url: str
+    model: str
+    api_key: str
+}
+
+/// Resolves the endpoint for one run. A non-empty flag wins over the provider's value; the key
+/// comes from `--api-key`, else from the provider's environment variable.
+pub fn resolve_endpoint(provider: str, base_url: str, model: str, api_key: str) -> Endpoint needs { std.sys.Env } fails { ProviderError } {
+    let p = provider_named(provider) ?? fail ProviderError { detail: "unknown provider `${provider}`; `bpi providers` lists them" }
+    let url = if base_url.len() > 0 { base_url.clone() } else { p.base_url.clone() }
+    let picked = if model.len() > 0 { model.clone() } else { p.model.clone() }
+    let key: str = if api_key.len() > 0 {
+        api_key.clone()
+    } else if p.key_env.len() > 0 {
+        match std.sys.Env.var(p.key_env) {
+            .Some(found) => found.clone(),
+            .None => fail ProviderError { detail: "${p.name} needs a key: set ${p.key_env} or pass --api-key" },
+        }
+    } else {
+        ""
+    }
+    Endpoint { base_url: url, model: picked, api_key: key }
+}
+
+/// The provider table as lines for `bpi providers`: name, default model, base URL, key env.
+pub fn provider_lines() -> Vec<str> {
+    let lines: Vec<str> = []
+    for p in providers() {
+        let key = if p.key_env.len() > 0 { p.key_env.clone() } else { "-" }
+        lines.push("${p.name}  ${p.model}  ${p.base_url}  key=${key}")
+    }
+    lines
+}
