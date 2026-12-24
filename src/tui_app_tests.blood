@@ -17,40 +17,20 @@ priv fn tui_test_state(style: u64) -> TuiState {
     }
 }
 
-test "all three red prototypes draw their chrome" {
-    let a1 = tui.TestApp.new<TuiMsg>(100, 30)
-    a1.draw { mut v => draw_tui(tui_test_state(1), mut v) }
-    assert a1.contains("◆ bpi")
-    assert a1.contains("you  create hello.blood")
-    assert a1.contains("message bpi")
-    assert a1.contains("2 turns")
-    assert a1.contains("PgUp PgDn scroll")
-
-    let a2 = tui.TestApp.new<TuiMsg>(100, 30)
-    a2.draw { mut v => draw_tui(tui_test_state(2), mut v) }
-    assert a2.contains("BPI")
-    assert a2.contains("ACTIVITY")
-    assert a2.contains("✓ write")
-
-    let a3 = tui.TestApp.new<TuiMsg>(100, 30)
-    a3.draw { mut v => draw_tui(tui_test_state(3), mut v) }
-    assert a3.contains("› create hello.blood")
-    assert a3.contains("▌")
-    assert a3.contains("Enter send")
-    assert !a3.contains("◆")
-}
-
-test "each prototype paints red, and each is a different palette" {
-    let p1 = palette_of(1)
-    let p2 = palette_of(2)
-    let p3 = palette_of(3)
-    assert p1.accent == tui.Color.hex(0xff5555)
-    assert p2.accent == tui.Color.hex(0xe01b24)
-    assert p3.accent == tui.Color.hex(0xb01e3a)
-    assert p1.accent != p2.accent && p2.accent != p3.accent
-    let a1 = tui.TestApp.new<TuiMsg>(80, 24)
-    a1.draw { mut v => draw_tui(tui_test_state(1), mut v) }
-    assert a1.ansi_str().contains("38;2;")
+test "session layout uses rules, code panels and a two-line footer across palettes" {
+    for style in 1..4 {
+        let app = tui.TestApp.new<TuiMsg>(100, 30)
+        app.draw { mut v => draw_tui(tui_test_state(style), mut v) }
+        assert app.row(0).contains("Create hello.blood")
+        assert app.contains("pub fn main()")
+        assert app.row(25).contains("────────")
+        assert app.row(27).contains("────────")
+        assert app.row(28).contains("project")
+        assert app.row(29).contains("test-model • auto")
+        assert app.ansi_str().contains("38;2;255;179;121")
+        assert app.ansi_str().contains("38;2;255;135;170")
+        assert app.ansi_str().contains("38;2;255;86;94")
+    }
 }
 
 test "text deltas coalesce into one assistant row and done finishes the turn" {
@@ -68,7 +48,7 @@ test "text deltas coalesce into one assistant row and done finishes the turn" {
     assert s.turns == 2
     assert s.status == "done · 2 turns"
     assert s.rows.len() == 4
-    assert s.rows[2].text == "bash {\"command\":\"ls\"}"
+    assert s.rows[2].text == "bash  ls"
     assert s.rows[3].text == "✓ bash: exit code 0"
     let _ = tui_apply(mut s, .Failed { message: "boom" })
     assert s.status == "error"
@@ -138,41 +118,25 @@ test "event lines from bpi run map to UI messages" {
     assert tui_event_msg(r#"{"type":"reasoning","delta":"think"}"#) is .Some(.Thought { text: "think" })
 }
 
-test "welcome switches layouts and inserts an editable prompt" {
+test "turn boundaries separate streamed code and preserve multiline tool previews" {
     let s = tui_test_state(1)
     s.rows.clear()
-    let app = tui.TestApp.new<TuiMsg>(80, 24)
-    for name in ["Ember", "Crimson", "Wine"] {
-        app.draw { mut v => draw_tui(s, mut v) }
-        assert app.contains("Welcome to Blood Pi")
-        assert app.contains(name)
-        assert app.contains("Tab style")
-        assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }) == KEY_REDRAW
-    }
-    assert s.style == 1
-    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0, kind: terminal.KEY_PRESS })
-    assert s.input == "Explain this project"
-    assert s.caret == s.input.len()
-    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS })
-    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    let line = event_line(.TurnStart)
+    assert tui_event_msg(line) is .Some(.TurnStart)
+    let _ = tui_apply(mut s, .TurnStart)
+    let _ = tui_apply(mut s, .Delta { text: "one" })
+    let _ = tui_apply(mut s, .TurnStart)
+    let _ = tui_apply(mut s, .Delta { text: "two" })
+    let _ = tui_apply(mut s, .Call { name: "edit", args: r#"{"path":"a","new":"first\nsecond"}"# })
+    assert s.rows[0].turn != s.rows[1].turn
+    assert s.rows[1].turn == s.rows[2].turn
+    assert s.rows[2].text == "edit  a\nfirst\nsecond"
+    let app = tui.TestApp.new<TuiMsg>(36, 9)
     app.draw { mut v => draw_tui(s, mut v) }
-    assert !app.contains("Welcome to Blood Pi")
-    assert app.contains("Explain this project")
-}
-
-test "crimson keeps conversation visible through a long run of tools" {
-    let s = tui_test_state(2)
-    for i in 0..40 {
-        s.rows.push(TuiRow { kind: 3, text: "read file $i" })
-    }
-    let app = tui.TestApp.new<TuiMsg>(100, 16)
+    assert app.contains("second") && !app.contains("one")
+    s.scroll = 5
     app.draw { mut v => draw_tui(s, mut v) }
-    assert app.contains("read file 39")
-    assert app.contains("you  create hello.blood")
-    assert app.contains("bpi  I wrote")
-    s.scroll = 20
-    app.draw { mut v => draw_tui(s, mut v) }
-    assert app.contains("bpi  I wrote")
+    assert app.contains("one")
 }
 
 test "ember welcome fits the red cell above the prompt at both sizes" {
@@ -181,12 +145,12 @@ test "ember welcome fits the red cell above the prompt at both sizes" {
     let app = tui.TestApp.new<TuiMsg>(80, 24)
     app.draw { mut v => draw_tui(s, mut v) }
     assert app.contains("⢴⣽⢿⣿⢿⢽⠝⠅")
-    assert app.contains("Welcome to Blood Pi")
-    assert app.contains("message bpi")
+    assert app.contains("Blood Pi")
+    assert app.contains("^G Setup")
     app.resize(40, 16)
     app.draw { mut v => draw_tui(s, mut v) }
     assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
-    assert app.contains("Welcome to Blood Pi")
+    assert app.contains("Blood Pi")
     assert app.contains("Explain this project")
 }
 
@@ -209,8 +173,8 @@ test "setup isolates the prompt, switches models and moves selection to the foot
     assert s.input == "a" && !s.busy
     app.draw { mut v => draw_tui(s, mut v) }
     assert !app.row(0).contains("other")
-    assert app.row(23).contains("project")
-    assert app.row(23).contains("other · high")
+    assert app.row(22).contains("project")
+    assert app.row(23).contains("other • high")
     press_setup(mut s, 'g', terminal.MOD_CTRL)
     press_setup(mut s, 'u', terminal.MOD_CTRL)
     press_setup(mut s, 'z', 0)

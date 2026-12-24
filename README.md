@@ -24,10 +24,9 @@ blood build blood_pi.main -o ./bpi
 
 bpi providers                     # the provider table
 
-# red terminal UI: three prototypes, --demo shows sample rows with no model
-bpi tui --demo --style 1          # ember: header bar, transcript, rounded input box, status bar
-bpi tui --demo --style 2          # crimson split: activity column left, talk right
-bpi tui --demo --style 3          # wine minimal: no boxes, red prompts, one quiet line
+# Interactive chat and a sample coding session
+bpi tui
+bpi tui --demo
 bpi tui --style 2 --provider deepseek
 
 # a session you can continue
@@ -128,7 +127,7 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON, layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
 | `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines` |
-| `src/tui_app.blood` | the TUI: `Palette` (three red styles), `TuiState`/`TuiMsg`, `tui_apply`, `tui_key`, `tui_event`, worker that spawns `bpi run`, `draw_ember`/`draw_crimson`/`draw_wine`, `run_tui` |
+| `src/tui_app.blood` | the TUI: `Palette` (three red styles), `TuiState`/`TuiMsg`, `tui_apply`, `tui_key`, `tui_event`, worker that spawns `bpi run`, `draw_tui`, `run_tui` |
 | `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
 | `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
 | `src/tools.blood` | `service Tools`, `local_call`, the six tools, tool schemas |
@@ -186,27 +185,24 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
 
 ## TUI (`bpi tui`)
 
-`bpi tui` is a full-screen terminal chat in three red prototypes; pick one with `--style` and try
-it without a model with `--demo`:
-
-| `--style` | Name | Layout |
-|---|---|---|
-| `1` (default) | ember | panel header `◆ bpi`, scrolling transcript with `you`/`bpi`/reasoning/tool rows, rounded red input box, status bar |
-| `2` | crimson split | bright red title rule, left `ACTIVITY` column (tool calls and results), right transcript |
-| `3` | wine minimal | no boxes or borders: `›` prompts, dim tool one-liners, `▌` caret, one status line |
+`bpi tui` puts a scrollable conversation above the editor. The footer shows the workspace,
+status, model and thinking level. `--demo` previews a three-turn coding session.
+Each model turn gets a new accent from a repeating six-color palette. Write and edit calls
+show the proposed code, with the tool result below it. The TUI asks `bpi run` for
+`--turn-events` so multiple tools in one model response share a color. Without that flag
+the headless JSONL format is unchanged.
 
 Flags: `--provider`, `--model`, `--base-url`, `--api-key`, `--root`, `--tools`, `--context`,
 `--max-turns`, `--session` (default `/tmp/bpi-tui-<pid>.jsonl`), `-s/--style`, `--demo`.
 
 Run `./bpi tui` for the welcome screen. Type a prompt or press `→` on an empty line to
 insert the suggested prompt for editing. `--demo` opens directly on a sample conversation.
-`Tab` cycles Ember → Crimson → Wine without losing your draft or conversation. Below 60
-columns, Crimson folds activity into the transcript.
+`Tab` cycles the red palettes (`--style 1` Ember, `2` Crimson, `3` Wine).
 
 Press **Ctrl-G** to open setup. Use **↑/↓** or **Tab** to switch fields and **←/→**
 to cycle models or thinking levels. Suggestions are examples, not a list of installed models.
 On Model, **Ctrl-U** clears the name so you can type an exact ID for your current provider.
-**Enter** applies to future prompts in this TUI session; **Esc** cancels. The Ember footer
+**Enter** applies to future prompts in this TUI session; **Esc** cancels. The footer
 shows the working folder, model and thinking level. `auto` leaves reasoning to the provider;
 `low`, `medium` and `high` send `reasoning_effort` (requires model support). Headless runs
 accept the same levels via `bpi run --thinking`.
@@ -221,6 +217,6 @@ over a channel plus a terminal wake. Everything about providers, tools, `--conte
 sessions is therefore the `bpi run` behaviour; the TUI only draws. `tui` comes from `pkg/tui` +
 `pkg/terminal` (manifest has `ffi: Ffi {}`, the `tui` dep and its grant).
 
-Draw tests use `tui.TestApp` headless (`src/tui_app_tests.blood`): the three prototypes render,
-each uses a different red palette, deltas coalesce, keys edit/submit/quit, and event lines map
+Draw tests use `tui.TestApp` headless (`src/tui_app_tests.blood`): all three palettes render,
+turn colors follow model boundaries, deltas coalesce, keys edit/submit/quit, and event lines map
 to messages.

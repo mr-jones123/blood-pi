@@ -4,6 +4,7 @@ namespace blood_pi
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Event {
+    TurnStart
     Text { delta: str }
     Reasoning { delta: str }
     ToolCall { id: str, name: str, args: str }

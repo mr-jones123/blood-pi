@@ -24,6 +24,7 @@ pub fn run_agent(
     let last_text: str = ""
     while turn < max_turns {
         turn += 1
+        let _ = on_event(Event.TurnStart)
         let req = ChatRequest { messages: messages.clone(), tools: tools.clone() }
         let msg = Llm.complete(req, { d => on_delta(d, on_event) })?
         messages.push(Message.Assistant { message: msg.clone() })

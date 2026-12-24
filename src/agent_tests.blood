@@ -45,10 +45,12 @@ test "a scripted exchange runs the tool, then finishes on the text" {
     assert out.turns == 2
     assert out.stop == "done"
     assert out.text == "all done"
-    assert events.len() == 5
-    assert events[1] == Event.ToolCall { id: "c1", name: "read", args: r#"{"path":"a.txt"}"# }
-    assert events[2] == Event.ToolResult { id: "c1", name: "read", text: "ran read in .", ok: true }
-    assert events[4] == Event.Done { turns: 2, text: "all done", stop: "done" }
+    assert events.len() == 7
+    assert events[0] == Event.TurnStart
+    assert events[4] == Event.TurnStart
+    assert events[2] == Event.ToolCall { id: "c1", name: "read", args: r#"{"path":"a.txt"}"# }
+    assert events[3] == Event.ToolResult { id: "c1", name: "read", text: "ran read in .", ok: true }
+    assert events[6] == Event.Done { turns: 2, text: "all done", stop: "done" }
 }
 
 test "the loop stops at max_turns" {

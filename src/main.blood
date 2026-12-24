@@ -10,7 +10,7 @@ pub enum Command {
     Benchgrep(BenchArgs),
     /// List the model providers bpi knows
     Providers,
-    /// Chat in a red terminal UI (`--style 1 ember`, `2 crimson split`, `3 wine minimal`)
+    /// Interactive coding session
     Tui(TuiArgs),
 }
 
@@ -44,8 +44,8 @@ pub struct TuiArgs {
     /// Session JSONL file (default `/tmp/bpi-tui-<pid>.jsonl`)
     @cli.Command(help: "Session JSONL file (default /tmp/bpi-tui-<pid>.jsonl)")
     session: str = "",
-    /// Prototype: 1 ember, 2 crimson split, 3 wine minimal
-    @cli.Command(short: "s", help: "Prototype: 1 ember, 2 crimson split, 3 wine minimal")
+    /// Palette: 1 ember, 2 crimson, 3 wine
+    @cli.Command(short: "s", help: "Palette: 1 ember, 2 crimson, 3 wine")
     style: u64 = 1,
     /// Show sample rows without calling a model
     @cli.Command(help: "Show sample rows without calling a model")
@@ -73,6 +73,8 @@ pub struct RunArgs {
     /// Session JSONL file to load and append to
     @cli.Command(help: "Session JSONL file to load and append to")
     session: str = "",
+    @cli.Command(help: "Include turn boundaries in the event stream")
+    turn_events: bool = false,
     /// Reasoning effort (auto leaves the provider default unchanged)
     @cli.Command(help: "Reasoning effort: auto, low, medium, or high")
     thinking: str = "auto",
@@ -254,7 +256,10 @@ priv fn run_once(args: RunArgs) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys
     }
     let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs_for(args.context == "repl") }
     let outcome = try {
-        run_agent(mut messages, specs, args.max_turns, args.root, { ev => { emit(ev); true } })?
+        run_agent(mut messages, specs, args.max_turns, args.root, { ev => {
+            if args.turn_events || !(ev is .TurnStart) { emit(ev) }
+            true
+        } })?
     } catch {
         e => {
             emit(Event.Error { message: llm_error_text(e) })
