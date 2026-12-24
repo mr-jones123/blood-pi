@@ -1,0 +1,578 @@
+namespace blood_pi
+
+/// The red shades of one TUI prototype.
+@derive(Copy)
+pub struct Palette {
+    bg: tui.Color
+    panel: tui.Color
+    accent: tui.Color
+    bright: tui.Color
+    dim: tui.Color
+    text: tui.Color
+    ok: tui.Color
+    err: tui.Color
+}
+
+/// Prototype 1: ember. 2: crimson split. 3: wine minimal. All red.
+pub fn palette_of(style: u64) -> Palette {
+    if style == 2 {
+        Palette {
+            bg: tui.Color.hex(0x14070a),
+            panel: tui.Color.hex(0x240a10),
+            accent: tui.Color.hex(0xe01b24),
+            bright: tui.Color.hex(0xff6b7a),
+            dim: tui.Color.hex(0x8a3545),
+            text: tui.Color.hex(0xf3e3e5),
+            ok: tui.Color.hex(0xffa070),
+            err: tui.Color.hex(0xff3355),
+        }
+    } else if style == 3 {
+        Palette {
+            bg: tui.Color.hex(0x0e0708),
+            panel: tui.Color.hex(0x0e0708),
+            accent: tui.Color.hex(0xb01e3a),
+            bright: tui.Color.hex(0xd94a5a),
+            dim: tui.Color.hex(0x7a3345),
+            text: tui.Color.hex(0xe8d6d8),
+            ok: tui.Color.hex(0xe0a080),
+            err: tui.Color.hex(0xe03050),
+        }
+    } else {
+        Palette {
+            bg: tui.Color.hex(0x160a0a),
+            panel: tui.Color.hex(0x2a1010),
+            accent: tui.Color.hex(0xff5555),
+            bright: tui.Color.hex(0xff8a5c),
+            dim: tui.Color.hex(0x8a4a4a),
+            text: tui.Color.hex(0xf5e6e0),
+            ok: tui.Color.hex(0xffb37a),
+            err: tui.Color.hex(0xff2e4d),
+        }
+    }
+}
+
+/// One line in the transcript. kind: 0 user, 1 assistant, 2 reasoning, 3 tool call,
+/// 4 tool result, 5 error.
+pub struct TuiRow {
+    kind: u8
+    text: str
+}
+
+/// Everything the TUI draws from.
+pub struct TuiState {
+    rows: Vec<TuiRow>
+    input: str
+    caret: u64
+    busy: bool
+    status: str
+    turns: u64
+    style: u64
+    scroll: u64
+    header: str
+    pending: str
+}
+
+/// Messages from the worker task into the UI.
+pub enum TuiMsg {
+    Delta { text: str }
+    Thought { text: str }
+    Call { name: str, args: str }
+    Result { name: str, text: str, ok: bool }
+    Done { text: str, turns: u64, stop: str }
+    Failed { message: str }
+}
+
+/// What `bpi tui` was asked to run, passed to the worker that spawns `bpi run`.
+pub struct TuiJob {
+    exe: str
+    provider: str
+    model: str
+    base_url: str
+    api_key: str
+    session: str
+    root: str
+    tools: str
+    context: str
+    max_turns: u64
+}
+
+pub const KEY_NONE: u8 = 0
+pub const KEY_REDRAW: u8 = 1
+pub const KEY_QUIT: u8 = 2
+pub const KEY_SUBMIT: u8 = 3
+
+priv fn clip_chars(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let b = s.floor_char_boundary(max)
+    let out = s[0..b].clone()
+    out.push("…")
+    out
+}
+
+priv fn first_line(s: str) -> str {
+    for row in s.lines() {
+        let t = row.trim()
+        if t.len() > 0 { return t.clone() }
+    }
+    ""
+}
+
+priv fn insert_at(s: str, at: u64, ins: str) -> str {
+    let out = s[0..at].clone()
+    out.push(ins)
+    out.push(s[at..s.len()].clone())
+    out
+}
+
+priv fn delete_before(s: str, at: u64) -> str {
+    if at == 0 { return s.clone() }
+    let b = s.floor_char_boundary(at - 1)
+    let out = s[0..b].clone()
+    out.push(s[at..s.len()].clone())
+    out
+}
+
+priv fn next_boundary(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    if i > s.len() { s.len() } else { i }
+}
+
+/// Appends to the last row when it is the same kind, so streamed deltas gather in one row.
+priv fn append_row(mut s: TuiState, kind: u8, text: str) {
+    if s.rows.len() > 0 {
+        let last = s.rows.len() - 1
+        if s.rows[last].kind == kind && (kind == 1 || kind == 2) {
+            s.rows[last].text.push(text)
+            return
+        }
+    }
+    s.rows.push(TuiRow { kind, text: text.clone() })
+}
+
+/// Updates the state for one message from the worker.
+pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
+    match msg {
+        .Delta { text } => {
+            append_row(mut s, 1, text)
+            .Redraw
+        }
+        .Thought { text } => {
+            append_row(mut s, 2, text)
+            .Redraw
+        }
+        .Call { name, args } => {
+            s.busy = true
+            append_row(mut s, 3, "${name} ${clip_chars(first_line(args), 100)}")
+            s.status = "running ${name}"
+            .Redraw
+        }
+        .Result { name, text, ok } => {
+            let mark = if ok { "✓" } else { "✗" }
+            append_row(mut s, 4, "${mark} ${name}: ${clip_chars(first_line(text), 140)}")
+            .Redraw
+        }
+        .Done { text, turns, stop } => {
+            s.busy = false
+            s.turns = turns
+            s.status = if stop == "done" { "done · ${turns} turns" } else { "${stop} · ${turns} turns" }
+            if text.len() > 0 && s.rows.len() == 0 { append_row(mut s, 1, text) }
+            .Redraw
+        }
+        .Failed { message } => {
+            s.busy = false
+            s.status = "error"
+            append_row(mut s, 5, message)
+            .Redraw
+        }
+    }
+}
+
+/// Handles one terminal event: line editing, submit on Enter, scroll, quit on Ctrl-C.
+pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return KEY_NONE }
+            if mods & terminal.MOD_CTRL != 0 {
+                if code == 'c' { return KEY_QUIT }
+                return KEY_NONE
+            }
+            if code == terminal.KEY_ENTER {
+                let text = s.input.trim().clone()
+                if text.len() == 0 || s.busy { return KEY_NONE }
+                s.pending = text
+                s.input = ""
+                s.caret = 0
+                s.busy = true
+                s.status = "thinking"
+                s.scroll = 0
+                s.rows.push(TuiRow { kind: 0, text: s.pending.clone() })
+                return KEY_SUBMIT
+            }
+            if code == terminal.KEY_BACKSPACE {
+                if s.caret > 0 {
+                    s.input = delete_before(s.input, s.caret)
+                    s.caret = s.input.floor_char_boundary(s.caret - 1)
+                    return KEY_REDRAW
+                }
+                return KEY_NONE
+            }
+            if code == terminal.KEY_LEFT {
+                if s.caret > 0 { s.caret = s.input.floor_char_boundary(s.caret - 1) }
+                return KEY_REDRAW
+            }
+            if code == terminal.KEY_RIGHT {
+                if s.caret < s.input.len() { s.caret = next_boundary(s.input, s.caret) }
+                return KEY_REDRAW
+            }
+            if code == terminal.KEY_PAGE_UP || code == terminal.KEY_UP {
+                s.scroll += 5
+                return KEY_REDRAW
+            }
+            if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_DOWN {
+                if s.scroll > 5 { s.scroll -= 5 } else { s.scroll = 0 }
+                return KEY_REDRAW
+            }
+            if code >= 32 && code != 127 && mods == 0 {
+                let ch = std.text.from_scalar(code)
+                s.input = insert_at(s.input, s.caret, ch)
+                s.caret += ch.len()
+                return KEY_REDRAW
+            }
+            KEY_NONE
+        }
+        _ => KEY_NONE,
+    }
+}
+
+/// One JSONL event line from `bpi run` as a UI message.
+pub fn tui_event_msg(line: str) -> Option<TuiMsg> {
+    let parsed: Option<TuiMsg> = parse_event(line) ?? .None
+    parsed
+}
+
+priv fn parse_event(line: str) -> Option<TuiMsg> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let kind = c.field("type")?.as_str()?
+    if kind == "text" { return .Some(.Delta { text: c.field("delta")?.as_str()? }) }
+    if kind == "reasoning" { return .Some(.Thought { text: c.field("delta")?.as_str()? }) }
+    if kind == "tool_call" {
+        return .Some(.Call { name: c.field("name")?.as_str()?, args: c.field("args")?.as_str()? })
+    }
+    if kind == "tool_result" {
+        return .Some(.Result {
+            name: c.field("name")?.as_str()?,
+            text: c.field("text")?.as_str()?,
+            ok: c.field("ok")?.as_bool()?,
+        })
+    }
+    if kind == "done" {
+        return .Some(.Done {
+            text: c.field("text")?.as_str()?,
+            turns: c.field("turns")?.as_u64()?,
+            stop: c.field("stop")?.as_str()?,
+        })
+    }
+    if kind == "error" { return .Some(.Failed { message: c.field("message")?.as_str()? }) }
+    .None
+}
+
+/// Runs one prompt: spawns `bpi run` and turns its event lines into messages.
+priv fn run_turn(prompt: str, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
+    needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
+    let cmd = std.sys.command(job.exe)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "--provider")
+    std.sys.arg(mut cmd, job.provider)
+    std.sys.arg(mut cmd, "--model")
+    std.sys.arg(mut cmd, job.model)
+    std.sys.arg(mut cmd, "--base-url")
+    std.sys.arg(mut cmd, job.base_url)
+    if job.api_key.len() > 0 {
+        std.sys.arg(mut cmd, "--api-key")
+        std.sys.arg(mut cmd, job.api_key)
+    }
+    std.sys.arg(mut cmd, "--root")
+    std.sys.arg(mut cmd, job.root)
+    std.sys.arg(mut cmd, "--tools")
+    std.sys.arg(mut cmd, job.tools)
+    std.sys.arg(mut cmd, "--context")
+    std.sys.arg(mut cmd, job.context)
+    std.sys.arg(mut cmd, "--max-turns")
+    std.sys.arg(mut cmd, "${job.max_turns}")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, job.session)
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, prompt)
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Failed { message: "could not start bpi run" })
+            let _ = waker.wake()
+            return
+        },
+    }
+    let lines = Lines.new()
+    loop {
+        let line = try { lines.read_from(mut child, 600_000_000_000)? } catch { ReplError { .. } => break }
+        if line.trim().len() == 0 { continue }
+        if tui_event_msg(line) is .Some(msg) {
+            let _ = std.sync.Sink.try_send(inbox, move msg)
+            let _ = waker.wake()
+        }
+    }
+    let _ = child.close() ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+/// Worker: takes prompts from `prompts` and runs one turn per prompt.
+priv fn tui_worker(prompts: std.sync.Channel<str>, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
+    needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let prompt = try { std.sync.Channel.recv(prompts)? } catch { std.sync.ChannelClosed { .. } => break }
+        run_turn(prompt, inbox, waker, job)
+    }
+}
+
+/// Sends the pending prompt to the worker when `tui_key` asked for a submit.
+pub fn tui_event(mut s: TuiState, ev: terminal.Event, sink: std.sync.Sink<str>) -> tui.Action {
+    let code = tui_key(mut s, ev)
+    if code == KEY_SUBMIT {
+        let prompt = s.pending.clone()
+        s.pending = ""
+        let _ = std.sync.Sink.send(sink, move prompt)
+        return .Redraw
+    }
+    if code == KEY_QUIT { return .Quit }
+    if code == KEY_REDRAW { return .Redraw }
+    .None
+}
+
+fn row_color(kind: u8, p: Palette) -> tui.Color {
+    if kind == 0 { p.bright } else if kind == 1 { p.text } else if kind == 2 { p.dim } else if kind == 3 { p.ok } else if kind == 4 { p.dim } else if kind == 5 { p.err } else { p.text }
+}
+
+fn status_text(s: TuiState) -> str {
+    if s.busy { "● ${s.status}" } else { "○ ${s.status}" }
+}
+
+fn row_line(kind: u8, text: str, style: u64) -> str {
+    if style == 3 {
+        if kind == 0 { return "› ${text}" }
+        if kind == 3 { return "  · ${text}" }
+        if kind == 4 { return "  · ${text}" }
+        if kind == 5 { return "  ! ${text}" }
+        return "  ${text}"
+    }
+    if kind == 0 { "you  ${text}" } else if kind == 1 { "bpi  ${text}" } else if kind == 2 { "     ${text}" } else if kind == 3 { "  ⚙ ${text}" } else if kind == 4 { "  ↳ ${text}" } else if kind == 5 { "  ! ${text}" } else { "  · ${text}" }
+}
+
+/// Transcript window: the rows that fit, scrolled by `s.scroll` from the tail.
+priv fn window(s: TuiState, visible: u64) -> (u64, u64) {
+    let total = s.rows.len()
+    let max_scroll = if total > visible { total - visible } else { 0 }
+    let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
+    let first = max_scroll - off
+    let last = if first + visible < total { first + visible } else { total }
+    (first, last)
+}
+
+/// Prototype 1: ember. Header bar, transcript, rounded input box, status bar.
+priv fn draw_ember(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
+    let w: u64 = v.width().to_u64()
+    let h: u64 = v.height().to_u64()
+    let visible = if h > 6 { h - 6 } else { 2 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
+            v.text("◆ bpi", tui.TextOptions { foreground: p.accent, bold: true })
+            v.text("  ${s.header}", tui.TextOptions { foreground: p.dim })
+            v.spacer(.Fill, .fixed(1))
+            v.text("${status_text(s)}", tui.TextOptions { foreground: p.bright, bold: true })
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), gap: 0 }) { mut v =>
+            let (first, last) = window(s, visible)
+            for i in first..last {
+                v.text(clip_chars(row_line(s.rows[i].kind, s.rows[i].text, 1), w - 3), tui.TextOptions { foreground: row_color(s.rows[i].kind, p), bold: s.rows[i].kind == 0, dim: s.rows[i].kind == 2 })
+            }
+        }
+        v.box(tui.Box { width: .Fill, height: .fixed(3), padding: .x(1), background: p.bg }) { mut v =>
+            let empty = s.input.len() == 0
+            let shown = if empty { "message bpi · Enter send · Ctrl-C quit" } else { s.input.clone() }
+            v.input_box("prompt", shown, tui.InputOptions {
+                foreground: p.text,
+                background: p.panel,
+                border_color: p.accent,
+                placeholder_color: p.dim,
+                border: .Rounded,
+                padding: .x(1),
+                cursor_col: s.caret.to_u32(),
+                width: .Fill,
+                is_placeholder: empty,
+            })
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
+            v.text("${s.turns} turns · ${s.rows.len()} rows", tui.TextOptions { foreground: p.dim })
+            v.spacer(.Fill, .fixed(1))
+            v.text("PgUp PgDn scroll", tui.TextOptions { foreground: p.dim })
+        }
+    }
+}
+
+/// Prototype 2: crimson split. Red title rule, activity column on the left, talk on the right.
+priv fn draw_crimson(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
+    let w: u64 = v.width().to_u64()
+    let h: u64 = v.height().to_u64()
+    let visible = if h > 7 { h - 7 } else { 2 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.accent, padding: .x(1) }) { mut v =>
+            v.text("BPI", tui.TextOptions { foreground: p.bg, bold: true })
+            v.text("  ${s.header}", tui.TextOptions { foreground: p.bg })
+            v.spacer(.Fill, .fixed(1))
+            v.text("${status_text(s)}", tui.TextOptions { foreground: p.bg, bold: true })
+        }
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Percent { percent: 34 }, height: .Fill, background: p.panel, padding: .x(1), gap: 0 }) { mut v =>
+                v.text("ACTIVITY", tui.TextOptions { foreground: p.accent, bold: true })
+                let acts: Vec<str> = []
+                for r in s.rows {
+                    if r.kind >= 3 { acts.push(r.text.clone()) }
+                }
+                let from = if acts.len() > visible { acts.len() - visible } else { 0 }
+                for i in from..acts.len() {
+                    v.text(clip_chars(acts[i].clone(), w * 34 / 100 - 3), tui.TextOptions { foreground: p.bright, dim: true })
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), gap: 0 }) { mut v =>
+                let (first, last) = window(s, visible)
+                for i in first..last {
+                    let k = s.rows[i].kind
+                    if k <= 2 {
+                        v.text(clip_chars(row_line(k, s.rows[i].text, 2), w - 3 - (w * 34 / 100)), tui.TextOptions { foreground: row_color(k, p), bold: k == 0, dim: k == 2 })
+                    }
+                }
+            }
+        }
+        v.box(tui.Box { width: .Fill, height: .fixed(3), padding: .x(1), background: p.bg }) { mut v =>
+            let empty = s.input.len() == 0
+            let shown = if empty { "message bpi · Enter send · Ctrl-C quit" } else { s.input.clone() }
+            v.input_box("prompt", shown, tui.InputOptions {
+                foreground: p.text,
+                background: p.panel,
+                border_color: p.bright,
+                placeholder_color: p.dim,
+                border: .Single,
+                padding: .x(1),
+                cursor_col: s.caret.to_u32(),
+                width: .Fill,
+                is_placeholder: empty,
+            })
+        }
+    }
+}
+
+/// Prototype 3: wine minimal. No boxes, red prompts, one quiet status line.
+priv fn draw_wine(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
+    let w: u64 = v.width().to_u64()
+    let h: u64 = v.height().to_u64()
+    let visible = if h > 4 { h - 4 } else { 2 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, padding: .x(1), gap: 0 }) { mut v =>
+        v.text("bpi · ${s.header} · ${status_text(s)}", tui.TextOptions { foreground: p.dim })
+        v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+            let (first, last) = window(s, visible)
+            for i in first..last {
+                let k = s.rows[i].kind
+                v.text(clip_chars(row_line(k, s.rows[i].text, 3), w - 3), tui.TextOptions { foreground: row_color(k, p), bold: k == 0, dim: k == 2 || k == 3 || k == 4 })
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            v.text("› ", tui.TextOptions { foreground: p.accent, bold: true })
+            if s.input.len() == 0 {
+                v.text("message bpi …", tui.TextOptions { foreground: p.dim })
+            } else {
+                v.text(s.input.clone(), tui.TextOptions { foreground: p.text })
+            }
+            v.text("▌", tui.TextOptions { foreground: p.accent })
+        }
+        v.text("Enter send · PgUp PgDn scroll · Ctrl-C quit · ${s.turns} turns", tui.TextOptions { foreground: p.dim })
+    }
+}
+
+/// Draws the chosen prototype.
+pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let p = palette_of(s.style)
+    if s.style == 2 { draw_crimson(s, mut v, p) } else if s.style == 3 { draw_wine(s, mut v, p) } else { draw_ember(s, mut v, p) }
+}
+
+/// Rows the demo state starts with, so the three prototypes can be viewed with no model.
+pub fn demo_rows() -> Vec<TuiRow> {
+    let rows: Vec<TuiRow> = []
+    rows.push(TuiRow { kind: 0, text: "create hello.blood that prints hi, run it, report the output" })
+    rows.push(TuiRow { kind: 2, text: "The user wants a file, then to run it. I will write it first." })
+    rows.push(TuiRow { kind: 3, text: "write {\"path\":\"hello.blood\",\"text\":\"print hi\"}" })
+    rows.push(TuiRow { kind: 4, text: "✓ write: wrote 11 bytes to hello.blood" })
+    rows.push(TuiRow { kind: 3, text: "bash {\"command\":\"blood run hello.blood\"}" })
+    rows.push(TuiRow { kind: 4, text: "✓ bash: exit code 0 · stdout: hi" })
+    rows.push(TuiRow { kind: 1, text: "I wrote hello.blood and ran it. It printed hi." })
+    rows
+}
+
+/// The TUI event loop: worker task + `tui.run`, in one scope.
+pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bpi: cannot find my own binary")
+            return 1
+        },
+    }
+    let session = if a.session.len() > 0 { a.session.clone() } else { "/tmp/bpi-tui-${std.sys.Process.pid()}.jsonl" }
+    let job = TuiJob {
+        exe,
+        provider: a.provider.clone(),
+        model: ep.model.clone(),
+        base_url: ep.base_url.clone(),
+        api_key: a.api_key.clone(),
+        session: session.clone(),
+        root: a.root.clone(),
+        tools: a.tools.clone(),
+        context: a.context.clone(),
+        max_turns: a.max_turns,
+    }
+    let rows: Vec<TuiRow> = if a.demo { demo_rows() } else { [] }
+    let st = TuiState {
+        rows,
+        input: "",
+        caret: 0,
+        busy: false,
+        status: if a.demo { "demo" } else { "ready" },
+        turns: if a.demo { 2 } else { 0 },
+        style: a.style,
+        scroll: 0,
+        header: "${a.provider} · ${ep.model}",
+        pending: "",
+    }
+    let config = tui.RunConfig { title: "bpi" }
+    let rt = tui.Runtime.new<TuiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel.new<TuiMsg>(4096)
+    let inbox_sink = std.sync.Channel.sink(inbox)
+    let prompts = std.sync.Channel.new<str>(8)
+    let psink = std.sync.Channel.sink(prompts)
+    let waker = wake.waker()
+    let status: i32 = scope {
+        let worker = fork { tui_worker(prompts, inbox_sink, waker, job) }
+        let code = tui.run(
+            mut rt, mut st, config, wake, inbox,
+            { mut s, mut v => draw_tui(s, mut v) },
+            { mut s, move msg => tui_apply(mut s, move msg) },
+            { mut s, ev, _bytes => tui_event(mut s, ev, psink) },
+        )
+        std.sync.Sink.close(psink)
+        std.sync.Sink.release(move psink)
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release(move prompts)
+        std.sync.Sink.release(move inbox_sink)
+        code
+    }
+    terminal.WakeChannel.close(move wake)
+    std.sync.Channel.release(move inbox)
+    if status == 0 { 0 } else { 1 }
+}

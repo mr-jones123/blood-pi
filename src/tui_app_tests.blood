@@ -1,0 +1,137 @@
+namespace blood_pi
+
+priv fn tui_test_state(style: u64) -> TuiState {
+    TuiState {
+        rows: demo_rows(),
+        input: "",
+        caret: 0,
+        busy: false,
+        status: "demo",
+        turns: 2,
+        style,
+        scroll: 0,
+        header: "ollama · test-model",
+        pending: "",
+    }
+}
+
+test "all three red prototypes draw their chrome" {
+    let a1 = tui.TestApp.new<TuiMsg>(100, 30)
+    a1.draw { mut v => draw_tui(tui_test_state(1), mut v) }
+    assert a1.contains("◆ bpi")
+    assert a1.contains("you  create hello.blood")
+    assert a1.contains("message bpi")
+    assert a1.contains("2 turns")
+    assert a1.contains("PgUp PgDn scroll")
+
+    let a2 = tui.TestApp.new<TuiMsg>(100, 30)
+    a2.draw { mut v => draw_tui(tui_test_state(2), mut v) }
+    assert a2.contains("BPI")
+    assert a2.contains("ACTIVITY")
+    assert a2.contains("✓ write")
+
+    let a3 = tui.TestApp.new<TuiMsg>(100, 30)
+    a3.draw { mut v => draw_tui(tui_test_state(3), mut v) }
+    assert a3.contains("› create hello.blood")
+    assert a3.contains("▌")
+    assert a3.contains("Enter send")
+    assert !a3.contains("◆")
+}
+
+test "each prototype paints red, and each is a different palette" {
+    let p1 = palette_of(1)
+    let p2 = palette_of(2)
+    let p3 = palette_of(3)
+    assert p1.accent == tui.Color.hex(0xff5555)
+    assert p2.accent == tui.Color.hex(0xe01b24)
+    assert p3.accent == tui.Color.hex(0xb01e3a)
+    assert p1.accent != p2.accent && p2.accent != p3.accent
+    let a1 = tui.TestApp.new<TuiMsg>(80, 24)
+    a1.draw { mut v => draw_tui(tui_test_state(1), mut v) }
+    assert a1.ansi_str().contains("38;2;")
+}
+
+test "text deltas coalesce into one assistant row and done finishes the turn" {
+    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, header: "x", pending: "" }
+    let _ = tui_apply(mut s, .Delta { text: "Hel" })
+    let _ = tui_apply(mut s, .Delta { text: "lo" })
+    assert s.rows.len() == 1
+    assert s.rows[0].kind == 1
+    assert s.rows[0].text == "Hello"
+    let _ = tui_apply(mut s, .Thought { text: "hm" })
+    let _ = tui_apply(mut s, .Call { name: "bash", args: "{\"command\":\"ls\"}" })
+    let _ = tui_apply(mut s, .Result { name: "bash", text: "exit code 0\nstdout:\nhi\n", ok: true })
+    let _ = tui_apply(mut s, .Done { text: "Hello", turns: 2, stop: "done" })
+    assert !s.busy
+    assert s.turns == 2
+    assert s.status == "done · 2 turns"
+    assert s.rows.len() == 4
+    assert s.rows[2].text == "bash {\"command\":\"ls\"}"
+    assert s.rows[3].text == "✓ bash: exit code 0"
+    let _ = tui_apply(mut s, .Failed { message: "boom" })
+    assert s.status == "error"
+    assert s.rows.len() == 5
+}
+
+test "typing, backspace, enter and ctrl-c drive the input line" {
+    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, header: "x", pending: "" }
+    let _ = tui_key(mut s, terminal.Event.Key { code: 'h', mods: 0, kind: terminal.KEY_PRESS })
+    let _ = tui_key(mut s, terminal.Event.Key { code: 'i', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.input == "hi"
+    assert s.caret == 2
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.input == "h"
+    assert s.caret == 1
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.caret == 0
+    let _ = tui_key(mut s, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS })
+    assert s.input == "xh"
+    let code = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert code == KEY_SUBMIT
+    assert s.pending == "xh"
+    assert s.input == ""
+    assert s.rows.len() == 1
+    assert s.rows[0].text == "xh"
+    assert s.busy
+    let busy_enter = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert busy_enter == KEY_NONE
+    let quit = tui_key(mut s, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert quit == KEY_QUIT
+}
+
+test "event lines from bpi run map to UI messages" {
+    let m = tui_event_msg(r#"{"type":"text","delta":"Hi"}"#) ?? .Failed { message: "" }
+    match m {
+        .Delta { text } => assert text == "Hi",
+        _ => assert false,
+    }
+    let c = tui_event_msg(r#"{"type":"tool_call","id":"c1","name":"read","args":"{\"path\":\"a\"}"}"#) ?? .Failed { message: "" }
+    match c {
+        .Call { name, args } => {
+            assert name == "read"
+            assert args == "{\"path\":\"a\"}"
+        },
+        _ => assert false,
+    }
+    let r = tui_event_msg(r#"{"type":"tool_result","id":"c1","name":"read","text":"ok","ok":true}"#) ?? .Failed { message: "" }
+    match r {
+        .Result { name, text, ok } => {
+            assert name == "read" && text == "ok" && ok
+        },
+        _ => assert false,
+    }
+    let d = tui_event_msg(r#"{"type":"done","turns":3,"text":"bye","stop":"done"}"#) ?? .Failed { message: "" }
+    match d {
+        .Done { text, turns, stop } => {
+            assert text == "bye" && turns == 3 && stop == "done"
+        },
+        _ => assert false,
+    }
+    let e = tui_event_msg(r#"{"type":"error","message":"boom"}"#) ?? .Delta { text: "" }
+    match e {
+        .Failed { message } => assert message == "boom",
+        _ => assert false,
+    }
+    assert tui_event_msg("not json") is .None
+    assert tui_event_msg(r#"{"type":"reasoning","delta":"think"}"#) is .Some(.Thought { text: "think" })
+}

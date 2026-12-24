@@ -10,6 +10,7 @@ test "the run subcommand parses its flags" {
         },
         .Benchgrep(_) => assert false,
         .Providers => assert false,
+        .Tui(_) => assert false,
     }
 }
 
@@ -22,6 +23,7 @@ test "the benchgrep subcommand parses its flags" {
         },
         .Run(_) => assert false,
         .Providers => assert false,
+        .Tui(_) => assert false,
     }
 }
 
@@ -44,6 +46,7 @@ test "a bare invocation is a usage error, and run defaults are what run gets" {
         },
         .Benchgrep(_) => assert false,
         .Providers => assert false,
+        .Tui(_) => assert false,
     }
 }
 

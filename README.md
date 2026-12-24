@@ -24,6 +24,12 @@ blood build blood_pi.main -o ./bpi
 
 bpi providers                     # the provider table
 
+# red terminal UI: three prototypes, --demo shows sample rows with no model
+bpi tui --demo --style 1          # ember: header bar, transcript, rounded input box, status bar
+bpi tui --demo --style 2          # crimson split: activity column left, talk right
+bpi tui --demo --style 3          # wine minimal: no boxes, red prompts, one quiet line
+bpi tui --style 2 --provider deepseek
+
 # a session you can continue
 ./bpi run --session s.jsonl -p "first"
 ./bpi run --session s.jsonl -p "follow up"
@@ -122,6 +128,7 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON, layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
 | `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines` |
+| `src/tui_app.blood` | the TUI: `Palette` (three red styles), `TuiState`/`TuiMsg`, `tui_apply`, `tui_key`, `tui_event`, worker that spawns `bpi run`, `draw_ember`/`draw_crimson`/`draw_wine`, `run_tui` |
 | `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
 | `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
 | `src/tools.blood` | `service Tools`, `local_call`, the six tools, tool schemas |
@@ -175,3 +182,31 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   Blood 0.0.19 and what 0.0.21 changed.
 - `docs/research/grep-perf-2026-12.md` — grep: own byte scan, 2x rewrite, `bgrep` adoption and
   the interleaved numbers against `rg` and `bgrep`.
+
+
+## TUI (`bpi tui`)
+
+`bpi tui` is a full-screen terminal chat in three red prototypes; pick one with `--style` and try
+it without a model with `--demo`:
+
+| `--style` | Name | Layout |
+|---|---|---|
+| `1` (default) | ember | panel header `◆ bpi`, scrolling transcript with `you`/`bpi`/reasoning/tool rows, rounded red input box, status bar |
+| `2` | crimson split | bright red title rule, left `ACTIVITY` column (tool calls and results), right transcript |
+| `3` | wine minimal | no boxes or borders: `›` prompts, dim tool one-liners, `▌` caret, one status line |
+
+Flags: `--provider`, `--model`, `--base-url`, `--api-key`, `--root`, `--tools`, `--context`,
+`--max-turns`, `--session` (default `/tmp/bpi-tui-<pid>.jsonl`), `-s/--style`, `--demo`.
+Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` scroll the transcript,
+`Ctrl-C` quits.
+
+How it runs: the TUI process never calls the model itself. A worker task takes prompts from a
+channel and spawns `bpi run --session <file> ... -p <prompt>` (the same binary, through
+`std.sys.Process.self_path()`), reads its JSONL event lines, and sends `TuiMsg` values to the UI
+over a channel plus a terminal wake. Everything about providers, tools, `--context repl` and
+sessions is therefore the `bpi run` behaviour; the TUI only draws. `tui` comes from `pkg/tui` +
+`pkg/terminal` (manifest has `ffi: Ffi {}`, the `tui` dep and its grant).
+
+Draw tests use `tui.TestApp` headless (`src/tui_app_tests.blood`): the three prototypes render,
+each uses a different red palette, deltas coalesce, keys edit/submit/quit, and event lines map
+to messages.

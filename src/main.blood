@@ -10,6 +10,46 @@ pub enum Command {
     Benchgrep(BenchArgs),
     /// List the model providers bpi knows
     Providers,
+    /// Chat in a red terminal UI (`--style 1 ember`, `2 crimson split`, `3 wine minimal`)
+    Tui(TuiArgs),
+}
+
+/// Flags for `bpi tui`.
+@derive(cli.Command)
+pub struct TuiArgs {
+    /// Provider name: `ollama` or `deepseek`
+    @cli.Command(help: "Provider name (ollama, deepseek)")
+    provider: str = "ollama",
+    /// Overrides the provider's base URL
+    @cli.Command(help: "Overrides the provider's base URL")
+    base_url: str = "",
+    /// Overrides the provider's default model
+    @cli.Command(help: "Overrides the provider's default model")
+    model: str = "",
+    /// Overrides the provider's API key
+    @cli.Command(help: "Overrides the provider's API key")
+    api_key: str = "",
+    /// Working directory for tools
+    @cli.Command(help: "Working directory for tools")
+    root: str = ".",
+    /// Tools to offer: `all` or `none`
+    @cli.Command(help: "Tools to offer: all or none")
+    tools: str = "all",
+    /// Context mode: `full` or `repl`
+    @cli.Command(help: "Context mode: full or repl")
+    context: str = "full",
+    /// Maximum model turns per prompt
+    @cli.Command(help: "Maximum model turns per prompt")
+    max_turns: u64 = 8,
+    /// Session JSONL file (default `/tmp/bpi-tui-<pid>.jsonl`)
+    @cli.Command(help: "Session JSONL file (default /tmp/bpi-tui-<pid>.jsonl)")
+    session: str = "",
+    /// Prototype: 1 ember, 2 crimson split, 3 wine minimal
+    @cli.Command(short: "s", help: "Prototype: 1 ember, 2 crimson split, 3 wine minimal")
+    style: u64 = 1,
+    /// Show sample rows without calling a model
+    @cli.Command(help: "Show sample rows without calling a model")
+    demo: bool = false,
 }
 
 /// Flags for `bpi run`.
@@ -78,6 +118,27 @@ priv fn llm_error_text(e: LlmError) -> str {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let cmd = try { cli.parse<Command>(std.os.args())? } catch { u => return cli.report(u) }
     match cmd {
+        .Tui(a) => {
+            let ep = try {
+                resolve_endpoint(a.provider, a.base_url, a.model, a.api_key)?
+            } catch {
+                e => {
+                    say_err("bpi: ${e.detail}")
+                    return 2
+                },
+            }
+            provide {
+                std.sys.Host,
+                std.tasks.PoolTasks,
+                std.os.Libc,
+                std.os.ExitCleanup,
+                terminal.HostSys,
+                terminal.TermWakeCtlSys,
+                terminal.TermWakeSys,
+            } {
+                run_tui(a, ep)
+            }
+        },
         .Providers => {
             for row in provider_lines() {
                 std.sys.Stdio.write_out("${row}\n") ?? ()
