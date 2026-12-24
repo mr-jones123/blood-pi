@@ -171,3 +171,18 @@ test "arbitrary bytes never trap the bgrep parser" (seed: u64, mut t: std.Tape) 
     let hits = parse_bgrep_json(s)
     assert hits.len() >= 0
 }
+
+test "the bgrep layer searches a subdirectory and keeps paths relative to the root" {
+    provide { std.sys.Host, Grep.Bgrep } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("src/deep"))?
+        std.sys.write_text(t.join("src/deep/a.blood"), "beta\n")?
+        std.sys.write_text(t.join("other.blood"), "beta\n")?
+        let hits = Grep.scan("beta", t.path(), "src")?
+        assert hits.len() == 1
+        assert hits[0].path == "src/deep/a.blood"
+        assert hits[0].line == 1
+        assert hits[0].text == "beta"
+    }
+}
