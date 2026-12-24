@@ -87,3 +87,37 @@ the limiter is that it reads and scans on one thread.
   grep to `rg`-class time and unblocks `with_timeout` and the SIGINT watcher.
 - Or shell out to `bgrep` when it is on `PATH` (`bpi` is a process anyway): ~1 hour, buys 41 ms
   here, but adds an external dependency and loses the in-process tool path.
+
+
+## Update: the tool now runs `bgrep` (same session, after the measurement above)
+
+The `grep` tool no longer scans in process by default. `service Grep { fn scan(pattern, root, sub) }`
+in `grep.blood` has two layers: `Grep.Bgrep` (one `bgrep --no-config --json -e PATTERN -- SUB`
+child, parsed by the pure `parse_bgrep_json`) and `Grep.Builtin` (the byte scan above). `main`
+provides `Grep.Bgrep`; if the binary is missing (`std.sys.IoError`) or `BPI_GREP_BIN` points at
+nothing, `Grep.Bgrep` falls back to the byte scan, so `bpi` still works without `bgrep`.
+
+- Installed: `bgrep` 0.1.9 at `~/.local/bin/bgrep` (binary sha256 `11bbd2d5...95f70`, from the
+  macos-arm64 release archive whose sha256 is `dee688d0...c37d1`). Version override:
+  `BPI_GREP_BIN=/path/to/bgrep`.
+- Measured after the switch (9 interleaved whole-process rounds, load 4.13, same corpus, same
+  harness; `bpi(fallback)` is `BPI_GREP_BIN=/nonexistent/bgrep`):
+
+| Tool | `TODO` median (min-max) | `runTurn` median (min-max) | hits |
+|---|---|---|---|
+| bpi `grep` via `bgrep` | 37.8 ms (36.8-79.4) | 37.6 ms (37.2-38.2) | 23 / 2 |
+| bpi `grep` builtin fallback | 69.0 ms (68.2-76.7) | 69.4 ms (68.8-70.1) | 23 / 2 |
+| `rg` 15.2.0 | 37.3 ms (35.3-38.0) | 37.5 ms (35.9-38.0) | 23 / 2 |
+| `bgrep` 0.1.9 (CLI) | 34.5 ms (30.8-35.2) | 34.5 ms (33.7-35.3) | 23 / 2 |
+
+- Against the session baseline (168.0 ms before any change) this is 4.4x; against the built-in
+  fallback in the same run, 1.83x. It is now level with `rg` (37.8 vs 37.3 ms) and ~3 ms behind
+  `bgrep` run directly, which is the child process plus JSON parsing.
+- Tests: 48 pass (`blood test`); `blood check` ok; `blood lint` clean for the package's files.
+  New: `parse_bgrep_json` on a recorded 6-line sample, malformed records skipped, `Grep.Bgrep` on a
+  real `TempDir` file, a subdirectory search keeping root-relative paths, and a `std.Tape` test
+  that arbitrary bytes never trap the parser.
+- Known behaviour: a pattern refused by `regex` still answers `bad pattern <pattern>` (checked
+  before the scan); a `bgrep` exit code 2 answers the child's stderr as the failure text.
+  `bgrep` prints paths without line numbers in text mode and with `line_number` in `--json`; the
+  tool's output format `${path}:${line}: ${text}` is unchanged.
