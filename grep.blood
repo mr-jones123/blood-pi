@@ -1,0 +1,132 @@
+namespace blood_pi
+
+/// One matching line: the path relative to the search root, the 1-based line number
+/// and the line's text without its trailing newline.
+@derive(Eq, Show)
+pub struct GrepHit {
+    path: str
+    line: u64
+    text: str
+}
+
+/// Why a search could not run.
+@derive(Eq, Show)
+pub struct GrepError {
+    detail: str
+}
+
+/// Finding matching lines under a directory. `Grep.Bgrep` drives Blood's `bgrep`;
+/// `Grep.Builtin` is the in-process byte scan.
+pub service Grep {
+    fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError }
+}
+
+/// The first 100 hits `Grep` reports, clipped to a byte budget.
+pub const MAX_HITS: u64 = 100
+
+/// One `bgrep --json` record as a hit, or `None` when the record is not a match.
+priv fn parse_one(line: str) -> Option<GrepHit> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let kind = c.field("type")?.as_str()?
+    if kind != "match" { return .None }
+    let d = c.field("data")?
+    let raw_path = d.field("path")?.field("text")?.as_str()?
+    let number = d.field("line_number")?.as_u64()?
+    let raw_text = d.field("lines")?.field("text")?.as_str()?
+    let path = if raw_path.starts_with("./") { raw_path[2..raw_path.len()].clone() } else { raw_path.clone() }
+    let text = if raw_text.ends_with("\n") {
+        raw_text[0..raw_text.len() - 1].clone()
+    } else {
+        raw_text.clone()
+    }
+    .Some(GrepHit { path: path, line: number, text: text })
+}
+
+/// The match records of `bgrep --json` output. Lines that are not valid JSON, or are a
+/// record of another kind, are skipped rather than failing the whole search.
+pub fn parse_bgrep_json(text: str) -> Vec<GrepHit> {
+    let hits: Vec<GrepHit> = []
+    for line in text.lines() {
+        if line.trim().len() == 0 { continue }
+        let one: Option<GrepHit> = parse_one(line) ?? .None
+        if one is .Some(h) { hits.push(h) }
+    }
+    hits
+}
+
+/// The in-process scan: one `(?m)` search over each file's whole contents.
+priv fn builtin_scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> needs { std.sys.Fs } fails { GrepError } {
+    // `(?m)` makes `^` and `$` match at line edges, so one search over the whole file answers
+    // what one search per line used to, without a call per line. Runs on the calling thread:
+    // a worker would reach the `Tools` layer, and the interpreter host is not `Shareable`.
+    let matcher = try {
+        regex.Matcher.compile("(?m)${pattern}", regex.CompileOptions {})?
+    } catch {
+        regex.Refused { .. } => fail GrepError { detail: "bad pattern ${pattern}" },
+    }
+    let files: Vec<str> = []
+    list_files(root, sub, mut files)
+    let hits: Vec<GrepHit> = []
+    for f in files {
+        if hits.len() >= MAX_HITS { break }
+        let full = std.path.join(root, f)
+        let data: Vec<u8> = std.sys.Fs.read(full) ?? []
+        if data.len() == 0 { continue }
+        if has_nul(data, GLOB_BINARY_PROBE) { continue }
+        let pos: u64 = 0
+        let line_no: u64 = 1
+        loop {
+            let sp = match regex.Matcher.find_bytes_at(matcher, data, pos) {
+                .Some(hit) => hit,
+                .None => break,
+            }
+            loop {
+                let nl = std.bytes.find_byte(data, pos, sp.lo, '\n')
+                if nl >= sp.lo { break }
+                line_no += 1
+                pos = nl + 1
+            }
+            let line_end = std.bytes.find_byte(data, sp.lo, data.len(), '\n')
+            hits.push(GrepHit { path: f.clone(), line: line_no, text: std.text.from_utf8_lossy(data[pos..line_end]) })
+            if hits.len() >= MAX_HITS { break }
+            if line_end >= data.len() { break }
+            pos = line_end + 1
+            line_no += 1
+        }
+    }
+    hits
+}
+
+/// The byte-scan search over `std.sys.Fs`: no child process.
+pub layer Grep.Builtin: Grep needs { std.sys.Fs } {
+    fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError } {
+        builtin_scan(pattern, root, sub)?
+    }
+}
+
+/// The `bgrep` search: one child process per call, falling back to the byte scan when
+/// the binary is not installed.
+pub layer Grep.Bgrep: Grep needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError } {
+        let program = std.sys.Env.var("BPI_GREP_BIN") ?? "bgrep"
+        let cmd = std.sys.command(program)
+        std.sys.arg(mut cmd, "--no-config")
+        std.sys.arg(mut cmd, "--json")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, pattern)
+        std.sys.arg(mut cmd, "--")
+        let dir = if sub.len() == 0 { "." } else { sub.clone() }
+        std.sys.arg(mut cmd, dir)
+        std.sys.in_dir(mut cmd, root)
+        let output = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => return builtin_scan(pattern, root, sub)?,
+            std.sys.Nonzero { output } => output,
+        }
+        let code: u8 = match output.status {
+            .Code { code } => code,
+            _ => 255,
+        }
+        if code == 2 { fail GrepError { detail: output.stderr.trim().clone() } }
+        parse_bgrep_json(output.stdout.clone())
+    }
+}

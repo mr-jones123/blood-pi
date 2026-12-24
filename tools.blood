@@ -204,49 +204,25 @@ priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process
     ToolOutcome { text: clip(text, MAX_OUT), ok: good }
 }
 
-priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
-    // `(?m)` makes `^` and `$` match at line edges, so one search over the whole file answers
-    // what one search per line used to, without a call per line. Runs on the calling thread:
-    // a worker would reach the `Tools` layer, and the interpreter host is not `Shareable`.
-    let matcher = try {
-        regex.Matcher.compile("(?m)${a.pattern}", regex.CompileOptions {})?
-    } catch {
+priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { Grep } {
+    // Compiled here as well as in the scan: the message for a refused pattern comes from
+    // this package, not from whatever engine answered the search.
+    let _matcher = try { regex.Matcher.compile(a.pattern, regex.CompileOptions {})? } catch {
         regex.Refused { .. } => return fail_text("bad pattern ${a.pattern}"),
     }
-    let files: Vec<str> = []
-    list_files(root, a.path, mut files)
-    let out = ""
-    let hits: u64 = 0
-    for f in files {
-        if hits >= 100 { break }
-        let full = std.path.join(root, f)
-        let data: Vec<u8> = std.sys.Fs.read(full) ?? []
-        if data.len() == 0 { continue }
-        if has_nul(data, GLOB_BINARY_PROBE) { continue }
-        let pos: u64 = 0
-        let line_no: u64 = 1
-        loop {
-            let sp = match regex.Matcher.find_bytes_at(matcher, data, pos) {
-                .Some(hit) => hit,
-                .None => break,
-            }
-            loop {
-                let nl = std.bytes.find_byte(data, pos, sp.lo, '\n')
-                if nl >= sp.lo { break }
-                line_no += 1
-                pos = nl + 1
-            }
-            let line_end = std.bytes.find_byte(data, sp.lo, data.len(), '\n')
-            let row = std.text.from_utf8_lossy(data[pos..line_end])
-            out.push("${f}:${line_no}: ${row}\n")
-            hits += 1
-            if hits >= 100 { break }
-            if line_end >= data.len() { break }
-            pos = line_end + 1
-            line_no += 1
-        }
+    let hits = try { Grep.scan(a.pattern, root, a.path)? } catch {
+        GrepError { detail } => return fail_text(detail),
     }
-    if hits == 0 { fail_text("no matches for ${a.pattern}") } else { ok_text(clip(out, MAX_OUT)) }
+    if hits.len() == 0 { return fail_text("no matches for ${a.pattern}") }
+    let out = ""
+    let n = hits.len()
+    if n > MAX_HITS { n = MAX_HITS }
+    let i: u64 = 0
+    while i < n {
+        out.push("${hits[i].path}:${hits[i].line}: ${hits[i].text}\n")
+        i += 1
+    }
+    ok_text(clip(out, MAX_OUT))
 }
 
 /// How many leading bytes are checked for a NUL before a file is treated as binary.
@@ -275,8 +251,8 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     if n == 0 { fail_text("no files found") } else { ok_text(clip(out, MAX_OUT)) }
 }
 
-/// Answers tool calls from the local machine: six tools over `std.sys.Fs` and `std.sys.Process`.
-pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+/// Answers tool calls from the local machine: six tools over `std.sys.Fs`, `std.sys.Process` and `Grep`.
+pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, Grep } fails { ToolError } {
     if call.name == "read" {
         let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
         return tool_read(a, root)
@@ -305,7 +281,7 @@ pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys
 }
 
 /// The plain tool host: the six local tools, no interpreter.
-pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process } {
+pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process, Grep } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         local_call(call, root)?
     }

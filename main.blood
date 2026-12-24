@@ -56,7 +56,7 @@ priv fn llm_error_text(e: LlmError) -> str {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
     if args.command == "benchgrep" {
-        return provide { std.sys.Host, std.tasks.PoolTasks } { bench_grep(args) }
+        return provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(args) }
     }
     if args.command != "run" {
         say_err("bpi: unknown subcommand `${args.command}`")
@@ -77,6 +77,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         http.tls.Live,
         Transport.Live(stream_cfg, tok),
         Llm.OpenAi(oc),
+        Grep.Bgrep,
     } {
         run_with_tools(args, tok)
     }
@@ -87,7 +88,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 /// Picks the tool host for the context mode and runs one prompt. The interpreter is created
 /// inside the provide that owns it, so its linear child is closed when the run ends.
 priv fn run_with_tools(args: Args, _tok: std.tasks.CancelToken) -> u8
-    needs { Llm, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if args.context == "repl" {
         if spawn_repl() is .Some(r) {
             let guard = std.sync.Mutex.new(move r)
@@ -105,7 +106,7 @@ priv fn run_with_tools(args: Args, _tok: std.tasks.CancelToken) -> u8
 }
 
 /// Timed driver for the grep tool: `bpi benchgrep --root DIR -p PATTERN` prints `ms hits`.
-priv fn bench_grep(args: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn bench_grep(args: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Grep } {
     let payload = std.json.encode(BenchGrepArgs { pattern: args.prompt.clone() })
     let call = ToolCall { id: "c", name: "grep", args: payload }
     let t0 = std.perf.now_ns()

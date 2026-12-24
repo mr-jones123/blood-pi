@@ -5,7 +5,7 @@ priv fn t_call(name: str, args: str, root: str) -> ToolOutcome needs { Tools } f
 }
 
 test "write then read round-trips through a tool call" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work")?
         let w = t_call("write", r#"{"path":"b.txt","text":"hello"}"#, "work")?
         assert w.ok
@@ -17,7 +17,7 @@ test "write then read round-trips through a tool call" {
 }
 
 test "read of a missing file fails with a message the model can read" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         let r = t_call("read", r#"{"path":"nope.txt"}"#, "work")?
         assert !r.ok
         assert r.text == "could not read nope.txt"
@@ -25,7 +25,7 @@ test "read of a missing file fails with a message the model can read" {
 }
 
 test "edit replaces the old text and reports a miss" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work")?
         let _ = t_call("write", r#"{"path":"a.txt","text":"one two one"}"#, "work")?
         let e = t_call("edit", r#"{"path":"a.txt","old":"one","new":"1"}"#, "work")?
@@ -39,7 +39,7 @@ test "edit replaces the old text and reports a miss" {
 }
 
 test "grep finds matching lines with path and line number" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work/src")?
         let _ = t_call("write", r#"{"path":"src/a.blood","text":"fn alpha()\nfn beta()\n"}"#, "work")?
         let _ = t_call("write", r#"{"path":"src/b.blood","text":"fn beta()\n"}"#, "work")?
@@ -53,7 +53,7 @@ test "grep finds matching lines with path and line number" {
 }
 
 test "find lists files under the root and filters by substring" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work/src")?
         let _ = t_call("write", r#"{"path":"src/a.blood","text":"x"}"#, "work")?
         let _ = t_call("write", r#"{"path":"notes.md","text":"y"}"#, "work")?
@@ -66,7 +66,7 @@ test "find lists files under the root and filters by substring" {
 }
 
 test "bad arguments and unknown tools come back as readable failures" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         let bad = t_call("read", r#"{}"#, "work")?
         assert !bad.ok
         assert bad.text == "read expects {path}"
@@ -79,7 +79,7 @@ test "bad arguments and unknown tools come back as readable failures" {
 }
 
 test "bash runs a command in the root and reports its output" {
-    provide { std.sys.Host, Tools.Local } {
+    provide { std.sys.Host, Grep.Builtin, Tools.Local } {
         let t = std.r#test.TempDir.with_prefix("bpi")?
         defer std.r#test.TempDir.close_quiet(move t)
         let out = Tools.call(ToolCall { id: "c1", name: "bash", args: r#"{"command":"printf hi > out.txt && cat out.txt"}"# }, t.path())?
@@ -92,7 +92,7 @@ test "bash runs a command in the root and reports its output" {
 }
 
 test "a failing command still returns its output" {
-    provide { std.sys.Host, Tools.Local } {
+    provide { std.sys.Host, Grep.Builtin, Tools.Local } {
         let t = std.r#test.TempDir.with_prefix("bpi")?
         defer std.r#test.TempDir.close_quiet(move t)
         let out = Tools.call(ToolCall { id: "c1", name: "bash", args: r#"{"command":"echo oops >&2; exit 3"}"# }, t.path())?
@@ -111,7 +111,7 @@ test "the tool menu names six tools with schema text" {
 }
 
 test "a caret anchor matches a line that is not the first" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work")?
         let _ = t_call("write", r#"{"path":"a.txt","text":"alpha\nbeta\n"}"#, "work")?
         let g = t_call("grep", r#"{"pattern":"^beta"}"#, "work")?
@@ -121,7 +121,7 @@ test "a caret anchor matches a line that is not the first" {
 }
 
 test "a line with two matches is reported once, and a binary file is skipped" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Tools.Local } {
+    provide { std.sys.MemFs, std.sys.Process.Test, Grep.Builtin, Tools.Local } {
         std.sys.Fs.make_dir_all("work")?
         let _ = t_call("write", r#"{"path":"a.txt","text":"beta beta\n"}"#, "work")?
         let _ = t_call("write", r#"{"path":"bin.dat","text":"beta\u0000beta\n"}"#, "work")?
@@ -129,4 +129,45 @@ test "a line with two matches is reported once, and a binary file is skipped" {
         assert g.ok
         assert g.text == "a.txt:1: beta beta\n"
     }
+}
+
+
+/// Two match records among the begin, end and summary records `bgrep --json` emits.
+priv const BGREP_JSON: str = r#"{"type":"begin","data":{"path":{"text":"./src/a.blood"}}}
+{"type":"match","data":{"path":{"text":"./src/a.blood"},"lines":{"text":"fn beta()\n"},"line_number":2,"absolute_offset":10,"submatches":[{"match":{"text":"beta"},"start":3,"end":7}]}}
+{"type":"end","data":{"path":{"text":"./src/a.blood"}}}
+{"type":"begin","data":{"path":{"text":"./src/b.blood"}}}
+{"type":"match","data":{"path":{"text":"./src/b.blood"},"lines":{"text":"beta();\n"},"line_number":1,"absolute_offset":0,"submatches":[]}}
+{"type":"summary","data":{"elapsed_total":{"secs":0,"nanos":1,"human":"0.000000s"},"stats":{"matches":2}}}
+"#;
+
+test "parse_bgrep_json reads match records and strips the dot prefix" {
+    let hits = parse_bgrep_json(BGREP_JSON)
+    assert hits.len() == 2
+    assert hits[0] == GrepHit { path: "src/a.blood", line: 2, text: "fn beta()" }
+    assert hits[1] == GrepHit { path: "src/b.blood", line: 1, text: "beta();" }
+}
+
+test "a match record with missing fields is skipped, not fatal" {
+    let hits = parse_bgrep_json("not json\n{\"type\":\"match\"}\n{\"type\":\"match\",\"data\":{}}\n")
+    assert hits.len() == 0
+}
+
+test "the bgrep layer finds matches in a real directory" {
+    provide { std.sys.Host, Grep.Bgrep } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("src"))?
+        std.sys.write_text(t.join("src/a.blood"), "fn alpha()\nfn beta()\n")?
+        let hits = Grep.scan("beta", t.path(), "")?
+        assert hits.len() == 1
+        assert hits[0] == GrepHit { path: "src/a.blood", line: 2, text: "fn beta()" }
+    }
+}
+
+test "arbitrary bytes never trap the bgrep parser" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(t.pick(120) + 1)
+    let s = std.text.from_utf8_lossy(raw)
+    let hits = parse_bgrep_json(s)
+    assert hits.len() >= 0
 }
