@@ -1,0 +1,55 @@
+namespace blood_pi
+
+test "the run subcommand parses its flags" {
+    let c = cli.parse<Command>(["run", "-p", "hi", "--max-turns", "3"])?
+    match c {
+        .Run(a) => {
+            assert a.prompt == "hi"
+            assert a.max_turns == 3
+            assert a.context == "full"
+        },
+        .Benchgrep(_) => assert false,
+    }
+}
+
+test "the benchgrep subcommand parses its flags" {
+    let c = cli.parse<Command>(["benchgrep", "--root", "/tmp/bpi-corpus", "-p", "TODO"])?
+    match c {
+        .Benchgrep(b) => {
+            assert b.root == "/tmp/bpi-corpus"
+            assert b.pattern == "TODO"
+        },
+        .Run(_) => assert false,
+    }
+}
+
+test "a bare invocation is a usage error, and run defaults are what run gets" {
+    let empty = try {
+        let _ = cli.parse<Command>([])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert empty
+    let c = cli.parse<Command>(["run"])?
+    match c {
+        .Run(a) => {
+            assert a.prompt == ""
+            assert a.root == "."
+            assert a.max_turns == 8
+            assert a.tools == "all"
+            assert a.context == "full"
+        },
+        .Benchgrep(_) => assert false,
+    }
+}
+
+test "an unknown subcommand is a usage error" {
+    let ok = try {
+        let _ = cli.parse<Command>(["nope"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert ok
+}

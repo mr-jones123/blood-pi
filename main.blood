@@ -3,10 +3,16 @@ namespace blood_pi
 /// bpi: a headless coding-agent harness in one binary.
 @derive(cli.Command)
 @cli.Command(name: "bpi", about: "A headless coding-agent harness", version: "0.1.0")
-pub struct Args {
-    /// Subcommand: `run` (the default)
-    @cli.Command(positional: true, help: "Subcommand: run")
-    command: str = "run",
+pub enum Command {
+    /// Run one prompt through the loop and print one JSON event per line
+    Run(RunArgs),
+    /// Time the grep tool against a directory
+    Benchgrep(BenchArgs),
+}
+
+/// Flags for `bpi run`.
+@derive(cli.Command)
+pub struct RunArgs {
     /// The prompt to send
     @cli.Command(short: "p", help: "The prompt to send")
     prompt: str = "",
@@ -36,6 +42,17 @@ pub struct Args {
     context: str = "full",
 }
 
+/// Flags for `bpi benchgrep`.
+@derive(cli.Command)
+pub struct BenchArgs {
+    /// The pattern to search for
+    @cli.Command(short: "p", help: "The pattern to search for")
+    pattern: str,
+    /// Directory to search
+    @cli.Command(help: "Directory to search")
+    root: str = ".",
+}
+
 /// Writes one event as a JSON line to stdout.
 priv fn emit(ev: Event) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(event_line(ev)) ?? ()
@@ -54,40 +71,38 @@ priv fn llm_error_text(e: LlmError) -> str {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
-    if args.command == "benchgrep" {
-        return provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(args) }
+    let cmd = try { cli.parse<Command>(std.os.args())? } catch { u => return cli.report(u) }
+    match cmd {
+        .Benchgrep(b) => provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(b) },
+        .Run(args) => {
+            let source = std.tasks.CancelSource.new()
+            let tok = source.token()
+            let stream_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true }
+            let oc = OpenAiConfig {
+                base_url: args.base_url.clone(),
+                api_key: args.api_key.clone(),
+                model: args.model.clone(),
+            }
+            let code: u8 = provide {
+                std.sys.Host,
+                std.tasks.PoolTasks,
+                http.DnsLookup,
+                http.tls.Live,
+                Transport.Live(stream_cfg, tok),
+                Llm.OpenAi(oc),
+                Grep.Bgrep,
+            } {
+                run_with_tools(args, tok)
+            }
+            std.tasks.CancelSource.close(move source)
+            code
+        },
     }
-    if args.command != "run" {
-        say_err("bpi: unknown subcommand `${args.command}`")
-        return 2
-    }
-    let source = std.tasks.CancelSource.new()
-    let tok = source.token()
-    let stream_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true }
-    let oc = OpenAiConfig {
-        base_url: args.base_url.clone(),
-        api_key: args.api_key.clone(),
-        model: args.model.clone(),
-    }
-    let code: u8 = provide {
-        std.sys.Host,
-        std.tasks.PoolTasks,
-        http.DnsLookup,
-        http.tls.Live,
-        Transport.Live(stream_cfg, tok),
-        Llm.OpenAi(oc),
-        Grep.Bgrep,
-    } {
-        run_with_tools(args, tok)
-    }
-    std.tasks.CancelSource.close(move source)
-    code
 }
 
 /// Picks the tool host for the context mode and runs one prompt. The interpreter is created
 /// inside the provide that owns it, so its linear child is closed when the run ends.
-priv fn run_with_tools(args: Args, _tok: std.tasks.CancelToken) -> u8
+priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken) -> u8
     needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if args.context == "repl" {
         if spawn_repl() is .Some(r) {
@@ -106,11 +121,11 @@ priv fn run_with_tools(args: Args, _tok: std.tasks.CancelToken) -> u8
 }
 
 /// Timed driver for the grep tool: `bpi benchgrep --root DIR -p PATTERN` prints `ms hits`.
-priv fn bench_grep(args: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Grep } {
-    let payload = std.json.encode(BenchGrepArgs { pattern: args.prompt.clone() })
+priv fn bench_grep(b: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Grep } {
+    let payload = std.json.encode(BenchGrepArgs { pattern: b.pattern.clone() })
     let call = ToolCall { id: "c", name: "grep", args: payload }
     let t0 = std.perf.now_ns()
-    let out = local_call(call, args.root) ?? ToolOutcome { text: "", ok: false }
+    let out = local_call(call, b.root) ?? ToolOutcome { text: "", ok: false }
     let t1 = std.perf.now_ns()
     let hits: u64 = 0
     for _row in out.text.lines() { hits += 1 }
@@ -134,7 +149,7 @@ priv fn spawn_repl() -> Option<Repl> needs { std.sys.Process, std.sys.Stdio } {
 }
 
 /// Loads the session, runs the loop, writes events and saves the session.
-priv fn run_once(args: Args) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_once(args: RunArgs) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let messages = try { load_session(args.session)? } catch {
         std.json.Bad { .. } => {
             emit(Event.Error { message: "bpi: session file is not a JSONL transcript" })

@@ -61,10 +61,11 @@ by that, not by harness work (the decoder path is ~0.2 us per SSE chunk).
 
 ## Deviations from the approved plan
 
-- **CLI subcommand enum**: `@derive(cli.Command)` on an enum with a payload variant fails in 0.0.19
-  with `[expand] rejected derive_attr: generator ... encode: malformed` (`Command_for_Command`). The
-  CLI is one `@derive(cli.Command)` struct with a positional `command` defaulting to `run`; `bpi run
-  -p ...` and `bpi -p ...` both parse.
+- **CLI subcommand enum**: `@derive(cli.Command)` on an enum with a payload variant failed in 0.0.19
+  with `[expand] rejected derive_attr: generator ... encode: malformed` (`Command_for_Command`), so
+  the CLI was one `@derive(cli.Command)` struct with a positional `command`. **Fixed in 0.0.21**; the
+  CLI is now `enum Command { Run(RunArgs), Benchgrep(BenchArgs) }` (`main.blood`), `bpi <COMMAND>`
+  with a usage error on a bare `bpi`, and four parse tests in `main_tests.blood`.
 - **`walk` dependency dropped**: `pkg/walk` was replaced by a 25-line `list_files` walker over
   `std.sys.Fs.list`, which also removed `ffi: Ffi {}` from `package.blood` (6 deps instead of 7).
 - **No `with_timeout` around tool calls**: `with_timeout` runs the body on a worker, and a scope with a
@@ -99,3 +100,17 @@ by that, not by harness work (the decoder path is ~0.2 us per SSE chunk).
   SIGINT watcher and parallel tool calls: 1-2 days, blocked on making the interpreter host
   `Portable + Shareable`.
 - pi head-to-head: minutes once the model is pulled and added to pi's `models.json`.
+
+
+## Toolchain 0.0.21 (2026-12-24)
+
+`package.blood` pins `toolchain: "0.0.21"` and `package.lock` re-pins the 7 packages from
+`refs/tags/v0.0.19` (2d107f1) to `refs/tags/v0.0.21` (37743b7). With 0.0.21: `blood check` ok,
+`blood test` 52 pass (48 + 4 CLI parse tests), `blood lint` 0 findings in the package's files,
+`blood build` ok, `blood bench -k decode` 186.5 ns/iter (0.0.19: 193.6), `./bpi benchgrep
+--root /tmp/bpi-corpus -p TODO` 33 ms 23 hits (unchanged), live ollama run works.
+
+The two blockers recorded above: the `cli.Command` enum derive is fixed; `with_timeout` around
+`Tools.call` with `Tools.Console` provided still fails with the same `worker_violation`
+(checked by patching a copy at `/tmp/bpi-021`), so `with_timeout`, the SIGINT watcher and
+parallel tool calls stay out.
