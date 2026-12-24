@@ -121,3 +121,19 @@ nothing, `Grep.Bgrep` falls back to the byte scan, so `bpi` still works without 
   before the scan); a `bgrep` exit code 2 answers the child's stderr as the failure text.
   `bgrep` prints paths without line numbers in text mode and with `line_number` in `--json`; the
   tool's output format `${path}:${line}: ${text}` is unchanged.
+
+
+## Update 2: bgrep only (decision)
+
+`Grep.Builtin` and `builtin_scan` are deleted; `Grep.Bgrep` is the only implementation of
+`service Grep` and a missing binary now fails with `bgrep not found: install it (brew install
+anomalyco/tap/bgrep) or set BPI_GREP_BIN` instead of falling back. `GLOB_BINARY_PROBE` and
+`has_nul` went with the byte scan. The three grep tests moved from `MemFs` to real `TempDir`
+files (bgrep cannot see a virtual file system) and compare sorted rows, because bgrep's default
+order is the walker's, not sorted; the other `Tools.Local` tests provide `Grep.Bgrep` with
+`std.sys.Env.Empty` where they still use `MemFs`.
+
+Measured after the change: `./bpi benchgrep --root /tmp/bpi-corpus -p TODO` 34-37 ms (23 hits),
+`-p runTurn` 37 ms (2 hits); with `BPI_GREP_BIN=/nonexistent/bgrep` the tool answers
+`bgrep not found: ...`. `blood test`: 48 pass, `blood check` ok, `blood lint` clean for the
+package's files.

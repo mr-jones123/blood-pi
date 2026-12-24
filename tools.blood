@@ -225,15 +225,6 @@ priv fn tool_grep(a: GrepArgs, root: str) -> ToolOutcome needs { Grep } {
     ok_text(clip(out, MAX_OUT))
 }
 
-/// How many leading bytes are checked for a NUL before a file is treated as binary.
-priv const GLOB_BINARY_PROBE: u64 = 8192
-
-/// Whether the first `limit` bytes of `data` hold a NUL byte.
-priv fn has_nul(data: [u8], limit: u64) -> bool {
-    let end = if data.len() < limit { data.len() } else { limit }
-    std.bytes.find_byte(data, 0, end, 0) < end
-}
-
 priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let files: Vec<str> = []
     list_files(root, "", mut files)

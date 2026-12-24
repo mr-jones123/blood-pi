@@ -15,8 +15,8 @@ pub struct GrepError {
     detail: str
 }
 
-/// Finding matching lines under a directory. `Grep.Bgrep` drives Blood's `bgrep`;
-/// `Grep.Builtin` is the in-process byte scan.
+/// Finding matching lines under a directory. The only implementation drives Blood's `bgrep`
+/// (`bgrep` on PATH, or `BPI_GREP_BIN`).
 pub service Grep {
     fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError }
 }
@@ -54,59 +54,9 @@ pub fn parse_bgrep_json(text: str) -> Vec<GrepHit> {
     hits
 }
 
-/// The in-process scan: one `(?m)` search over each file's whole contents.
-priv fn builtin_scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> needs { std.sys.Fs } fails { GrepError } {
-    // `(?m)` makes `^` and `$` match at line edges, so one search over the whole file answers
-    // what one search per line used to, without a call per line. Runs on the calling thread:
-    // a worker would reach the `Tools` layer, and the interpreter host is not `Shareable`.
-    let matcher = try {
-        regex.Matcher.compile("(?m)${pattern}", regex.CompileOptions {})?
-    } catch {
-        regex.Refused { .. } => fail GrepError { detail: "bad pattern ${pattern}" },
-    }
-    let files: Vec<str> = []
-    list_files(root, sub, mut files)
-    let hits: Vec<GrepHit> = []
-    for f in files {
-        if hits.len() >= MAX_HITS { break }
-        let full = std.path.join(root, f)
-        let data: Vec<u8> = std.sys.Fs.read(full) ?? []
-        if data.len() == 0 { continue }
-        if has_nul(data, GLOB_BINARY_PROBE) { continue }
-        let pos: u64 = 0
-        let line_no: u64 = 1
-        loop {
-            let sp = match regex.Matcher.find_bytes_at(matcher, data, pos) {
-                .Some(hit) => hit,
-                .None => break,
-            }
-            loop {
-                let nl = std.bytes.find_byte(data, pos, sp.lo, '\n')
-                if nl >= sp.lo { break }
-                line_no += 1
-                pos = nl + 1
-            }
-            let line_end = std.bytes.find_byte(data, sp.lo, data.len(), '\n')
-            hits.push(GrepHit { path: f.clone(), line: line_no, text: std.text.from_utf8_lossy(data[pos..line_end]) })
-            if hits.len() >= MAX_HITS { break }
-            if line_end >= data.len() { break }
-            pos = line_end + 1
-            line_no += 1
-        }
-    }
-    hits
-}
-
-/// The byte-scan search over `std.sys.Fs`: no child process.
-pub layer Grep.Builtin: Grep needs { std.sys.Fs } {
-    fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError } {
-        builtin_scan(pattern, root, sub)?
-    }
-}
-
-/// The `bgrep` search: one child process per call, falling back to the byte scan when
-/// the binary is not installed.
-pub layer Grep.Bgrep: Grep needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// The `bgrep` search: one child process per call. A missing binary is an error, not a
+/// silent fallback: `grep` is only ever bgrep.
+pub layer Grep.Bgrep: Grep needs { std.sys.Process, std.sys.Env } {
     fn scan(pattern: str, root: str, sub: str) -> Vec<GrepHit> fails { GrepError } {
         let program = std.sys.Env.var("BPI_GREP_BIN") ?? "bgrep"
         let cmd = std.sys.command(program)
@@ -119,7 +69,9 @@ pub layer Grep.Bgrep: Grep needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
         std.sys.arg(mut cmd, dir)
         std.sys.in_dir(mut cmd, root)
         let output = try { std.sys.Process.run(cmd)? } catch {
-            std.sys.IoError { .. } => return builtin_scan(pattern, root, sub)?,
+            std.sys.IoError { .. } => fail GrepError {
+                detail: "bgrep not found: install it (brew install anomalyco/tap/bgrep) or set BPI_GREP_BIN",
+            },
             std.sys.Nonzero { output } => output,
         }
         let code: u8 = match output.status {
