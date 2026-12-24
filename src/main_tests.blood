@@ -1,11 +1,12 @@
 namespace blood_pi
 
 test "the run subcommand parses its flags" {
-    let c = cli.parse<Command>(["run", "-p", "hi", "--max-turns", "3"])?
+    let c = cli.parse<Command>(["run", "-p", "hi", "--max-turns", "3", "--thinking", "high"])?
     match c {
         .Run(a) => {
             assert a.prompt == "hi"
             assert a.max_turns == 3
+            assert a.thinking == "high"
             assert a.context == "full"
         },
         .Benchgrep(_) => assert false,
@@ -41,6 +42,7 @@ test "a bare invocation is a usage error, and run defaults are what run gets" {
             assert a.prompt == ""
             assert a.root == "."
             assert a.max_turns == 8
+            assert a.thinking == "auto"
             assert a.tools == "all"
             assert a.context == "full"
         },
@@ -77,4 +79,10 @@ test "the provider flag is part of run" {
         .Run(a) => assert a.provider == "deepseek",
         _ => assert false,
     }
+}
+
+test "run accepts only supported thinking levels" {
+    for level in ["auto", "low", "medium", "high"] { assert valid_thinking(level) }
+    assert !valid_thinking("")
+    assert !valid_thinking("max")
 }

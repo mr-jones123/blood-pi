@@ -58,6 +58,24 @@ pub struct TuiRow {
     text: str
 }
 
+pub struct ChatSettings {
+    model: str
+    effort: u64 = 0
+}
+
+pub enum SetupFocus { Model, Thinking }
+
+pub struct TuiTurn {
+    prompt: str
+    model: str
+    thinking: str
+}
+
+priv fn thinking(level: u64) -> str {
+    let levels = ["auto", "low", "medium", "high"]
+    levels[level].clone()
+}
+
 /// Everything the TUI draws from.
 pub struct TuiState {
     rows: Vec<TuiRow>
@@ -68,7 +86,12 @@ pub struct TuiState {
     turns: u64
     style: u64
     scroll: u64
-    header: str
+    folder: str = "."
+    provider: str = "ollama"
+    settings: ChatSettings = ChatSettings { model: "" }
+    setup: Option<SetupFocus> = .None
+    draft: ChatSettings = ChatSettings { model: "" }
+    models: Vec<str> = []
     pending: str
 }
 
@@ -86,7 +109,6 @@ pub enum TuiMsg {
 pub struct TuiJob {
     exe: str
     provider: str
-    model: str
     base_url: str
     api_key: str
     session: str
@@ -188,6 +210,38 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
     }
 }
 
+priv fn setup_key(mut s: TuiState, code: u32) -> u8 {
+    if code == terminal.KEY_ESCAPE {
+        s.setup = .None
+    } else if code == terminal.KEY_ENTER {
+        let model = s.draft.model.trim()
+        if model.is_empty() || model.starts_with("-") { return KEY_NONE }
+        s.settings = ChatSettings { model, effort: s.draft.effort }
+        s.setup = .None
+    } else if code == terminal.KEY_TAB || code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        s.setup = if s.setup is .Some(.Model) { .Some(.Thinking) } else { .Some(.Model) }
+    } else if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT {
+        let right = code == terminal.KEY_RIGHT
+        if s.setup is .Some(.Thinking) {
+            s.draft.effort = (s.draft.effort + (if right { 1 } else { 3 })) % 4
+        } else if !s.models.is_empty() {
+            let n = s.models.len()
+            let next: u64 = 0
+            for i in 0..n {
+                if s.models[i] == s.draft.model { next = (i + (if right { 1 } else { n - 1 })) % n }
+            }
+            s.draft.model = s.models[next].clone()
+        }
+    } else if s.setup is .Some(.Model) {
+        if code == terminal.KEY_BACKSPACE {
+            s.draft.model = delete_before(s.draft.model, s.draft.model.len())
+        } else if code > 32 && code < 127 {
+            s.draft.model.push(std.text.from_scalar(code))
+        }
+    }
+    KEY_REDRAW
+}
+
 /// Handles one terminal event: line editing, submit on Enter, scroll, quit on Ctrl-C.
 pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
     match ev {
@@ -195,8 +249,18 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
             if kind == terminal.KEY_RELEASE { return KEY_NONE }
             if mods & terminal.MOD_CTRL != 0 {
                 if code == 'c' { return KEY_QUIT }
+                if code == 'g' && s.setup.is_none() {
+                    s.draft = ChatSettings { model: s.settings.model.clone(), effort: s.settings.effort }
+                    s.setup = .Some(.Model)
+                    return KEY_REDRAW
+                }
+                if code == 'u' && s.setup is .Some(.Model) {
+                    s.draft.model = ""
+                    return KEY_REDRAW
+                }
                 return KEY_NONE
             }
+            if s.setup.is_some() { return setup_key(mut s, code) }
             if code == terminal.KEY_TAB && mods == 0 {
                 s.style = if s.style == 3 { 1 } else { s.style + 1 }
                 s.scroll = 0
@@ -288,14 +352,16 @@ priv fn parse_event(line: str) -> Option<TuiMsg> fails { std.json.Bad } {
 }
 
 /// Runs one prompt: spawns `bpi run` and turns its event lines into messages.
-priv fn run_turn(prompt: str, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
+priv fn run_turn(turn: TuiTurn, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
     needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
     let cmd = std.sys.command(job.exe)
     std.sys.arg(mut cmd, "run")
     std.sys.arg(mut cmd, "--provider")
     std.sys.arg(mut cmd, job.provider)
     std.sys.arg(mut cmd, "--model")
-    std.sys.arg(mut cmd, job.model)
+    std.sys.arg(mut cmd, turn.model)
+    std.sys.arg(mut cmd, "--thinking")
+    std.sys.arg(mut cmd, turn.thinking)
     std.sys.arg(mut cmd, "--base-url")
     std.sys.arg(mut cmd, job.base_url)
     if job.api_key.len() > 0 {
@@ -313,7 +379,7 @@ priv fn run_turn(prompt: str, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Wake
     std.sys.arg(mut cmd, "--session")
     std.sys.arg(mut cmd, job.session)
     std.sys.arg(mut cmd, "-p")
-    std.sys.arg(mut cmd, prompt)
+    std.sys.arg(mut cmd, turn.prompt)
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
         std.sys.IoError { .. } => {
             let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Failed { message: "could not start bpi run" })
@@ -334,7 +400,7 @@ priv fn run_turn(prompt: str, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Wake
 }
 
 /// Worker: takes prompts from `prompts` and runs one turn per prompt.
-priv fn tui_worker(prompts: std.sync.Channel<str>, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
+priv fn tui_worker(prompts: std.sync.Channel<TuiTurn>, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
     needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc, std.tasks.Tasks } {
     loop {
         let prompt = try { std.sync.Channel.recv(prompts)? } catch { std.sync.ChannelClosed { .. } => break }
@@ -343,10 +409,10 @@ priv fn tui_worker(prompts: std.sync.Channel<str>, inbox: std.sync.Sink<TuiMsg>,
 }
 
 /// Sends the pending prompt to the worker when `tui_key` asked for a submit.
-pub fn tui_event(mut s: TuiState, ev: terminal.Event, sink: std.sync.Sink<str>) -> tui.Action {
+pub fn tui_event(mut s: TuiState, ev: terminal.Event, sink: std.sync.Sink<TuiTurn>) -> tui.Action {
     let code = tui_key(mut s, ev)
     if code == KEY_SUBMIT {
-        let prompt = s.pending.clone()
+        let prompt = TuiTurn { prompt: s.pending.clone(), model: s.settings.model.clone(), thinking: thinking(s.settings.effort) }
         s.pending = ""
         let _ = std.sync.Sink.send(sink, move prompt)
         return .Redraw
@@ -456,7 +522,8 @@ priv fn draw_ember(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
             v.text("◆ bpi  /  Ember", tui.TextOptions { foreground: p.accent, bold: true })
-            v.text("  ${s.header}", tui.TextOptions { foreground: p.dim })
+            v.text("  ^G setup", tui.TextOptions { foreground: p.bright })
+            if w >= 78 { v.text("   ${s.turns} turns · PgUp PgDn scroll", tui.TextOptions { foreground: p.dim }) }
             v.spacer(.Fill, .fixed(1))
             v.text("${status_text(s)}", tui.TextOptions { foreground: p.bright, bold: true })
         }
@@ -483,9 +550,9 @@ priv fn draw_ember(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
             })
         }
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
-            v.text("${s.turns} turns · ${s.rows.len()} rows", tui.TextOptions { foreground: p.dim })
+            v.text(clip_chars(s.folder, w / 3 - 2), tui.TextOptions { foreground: p.dim })
             v.spacer(.Fill, .fixed(1))
-            v.text("Tab style · PgUp PgDn scroll", tui.TextOptions { foreground: p.dim })
+            v.text("${clip_chars(s.settings.model, w - w / 3 - 12)} · ${thinking(s.settings.effort)}", tui.TextOptions { foreground: p.bright })
         }
     }
 }
@@ -498,7 +565,7 @@ priv fn draw_crimson(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.accent, padding: .x(1) }) { mut v =>
             v.text("BPI  /  Crimson", tui.TextOptions { foreground: p.bg, bold: true })
-            v.text("  ${s.header}", tui.TextOptions { foreground: p.bg })
+            v.text("  ^G setup · ${s.settings.model}", tui.TextOptions { foreground: p.bg })
             v.spacer(.Fill, .fixed(1))
             v.text("${status_text(s)}", tui.TextOptions { foreground: p.bg, bold: true })
         }
@@ -554,7 +621,7 @@ priv fn draw_wine(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     let h: u64 = v.height().to_u64()
     let visible = if h > 4 { h - 4 } else { 2 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, padding: .x(1), gap: 0 }) { mut v =>
-        v.text("bpi · Wine · ${s.header} · ${status_text(s)}", tui.TextOptions { foreground: p.dim })
+        v.text("bpi · Wine · ^G setup · ${s.settings.model} · ${status_text(s)}", tui.TextOptions { foreground: p.dim })
         v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
             if s.rows.is_empty() { welcome(s, mut v, p) }
             let (first, last) = window(s.rows.len(), s.scroll, visible)
@@ -576,6 +643,32 @@ priv fn draw_wine(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     }
 }
 
+priv fn draw_setup(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
+    let art = v.height() >= 17
+    let wide = v.width() >= 48
+    let model = s.setup is .Some(.Model)
+    let active = tui.TextOptions { foreground: p.bright, bold: true, background: p.panel }
+    let normal = tui.TextOptions { foreground: p.text }
+    let hint = tui.TextOptions { foreground: p.dim }
+    let value = if s.draft.model.is_empty() { "type model ID" } else { s.draft.model.clone() }
+    let limit = v.width().to_u64() - 16
+    let start = if value.len() > limit { value.floor_char_boundary(value.len() - limit) } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, justify: .Center, background: p.bg }) { mut v =>
+        if art {
+            ember_cell(mut v, false)
+            v.spacer(.fixed(1), .fixed(1))
+        }
+        v.text("Setup  /  ${s.provider}", active)
+        v.spacer(.fixed(1), .fixed(1))
+        v.text("Model     ‹ ${value[start..value.len()]} ›", if model { active } else { normal })
+        v.text("Thinking  ‹ ${thinking(s.draft.effort)} ›", if model { normal } else { active })
+        v.spacer(.fixed(1), .fixed(1))
+        if wide { v.text("Tab field · ← → pick · ^U clear model", hint) }
+        else { v.text("Tab field · ← → pick", hint) }
+        v.text("Enter apply · Esc cancel", normal)
+    }
+}
+
 /// Draws the chosen prototype.
 pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     let p = palette_of(s.style)
@@ -583,6 +676,7 @@ pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
         v.text("Resize to 26×9 · Ctrl-C", tui.TextOptions { foreground: p.bright })
         return
     }
+    if s.setup.is_some() { draw_setup(s, mut v, p); return }
     if s.style == 2 { draw_crimson(s, mut v, p) } else if s.style == 3 { draw_wine(s, mut v, p) } else { draw_ember(s, mut v, p) }
 }
 
@@ -601,7 +695,7 @@ pub fn demo_rows() -> Vec<TuiRow> {
 
 /// The TUI event loop: worker task + `tui.run`, in one scope.
 pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
-    needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    needs { std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
     let exe = try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bpi: cannot find my own binary")
@@ -612,7 +706,6 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
     let job = TuiJob {
         exe,
         provider: a.provider.clone(),
-        model: ep.model.clone(),
         base_url: ep.base_url.clone(),
         api_key: a.api_key.clone(),
         session: session.clone(),
@@ -622,6 +715,12 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
         max_turns: a.max_turns,
     }
     let rows: Vec<TuiRow> = if a.demo { demo_rows() } else { [] }
+    let root = if a.root == "." { std.sys.cwd() ?? a.root.clone() } else { std.path.normalize(a.root) }
+    let models: Vec<str> = [ep.model.clone()]
+    let suggestions = if a.provider == "ollama" { ["qwen3:8b", "llama3.2"] } else { ["deepseek-chat", "deepseek-reasoner"] }
+    for id in suggestions {
+        if !models.contains(id) { models.push(id.clone()) }
+    }
     let st = TuiState {
         rows,
         input: "",
@@ -631,7 +730,10 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
         turns: if a.demo { 2 } else { 0 },
         style: if a.style == 2 || a.style == 3 { a.style } else { 1 },
         scroll: 0,
-        header: "${a.provider} · ${ep.model}",
+        folder: std.path.file_name(root) ?? root.clone(),
+        provider: a.provider.clone(),
+        settings: ChatSettings { model: ep.model.clone() },
+        models,
         pending: "",
     }
     let config = tui.RunConfig { title: "bpi" }
@@ -639,7 +741,7 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
     let wake = terminal.WakeChannel.open()
     let inbox = std.sync.Channel.new<TuiMsg>(4096)
     let inbox_sink = std.sync.Channel.sink(inbox)
-    let prompts = std.sync.Channel.new<str>(8)
+    let prompts = std.sync.Channel.new<TuiTurn>(8)
     let psink = std.sync.Channel.sink(prompts)
     let waker = wake.waker()
     let status: i32 = scope {

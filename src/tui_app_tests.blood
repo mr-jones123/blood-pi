@@ -10,7 +10,9 @@ priv fn tui_test_state(style: u64) -> TuiState {
         turns: 2,
         style,
         scroll: 0,
-        header: "ollama · test-model",
+        folder: "project",
+        settings: ChatSettings { model: "test-model" },
+        models: ["test-model", "other"],
         pending: "",
     }
 }
@@ -52,7 +54,7 @@ test "each prototype paints red, and each is a different palette" {
 }
 
 test "text deltas coalesce into one assistant row and done finishes the turn" {
-    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, header: "x", pending: "" }
+    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
     let _ = tui_apply(mut s, .Delta { text: "Hel" })
     let _ = tui_apply(mut s, .Delta { text: "lo" })
     assert s.rows.len() == 1
@@ -74,7 +76,7 @@ test "text deltas coalesce into one assistant row and done finishes the turn" {
 }
 
 test "typing, backspace, enter and ctrl-c drive the input line" {
-    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, header: "x", pending: "" }
+    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
     let _ = tui_key(mut s, terminal.Event.Key { code: 'h', mods: 0, kind: terminal.KEY_PRESS })
     let _ = tui_key(mut s, terminal.Event.Key { code: 'i', mods: 0, kind: terminal.KEY_PRESS })
     assert s.input == "hi"
@@ -186,4 +188,51 @@ test "ember welcome fits the red cell above the prompt at both sizes" {
     assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
     assert app.contains("Welcome to Blood Pi")
     assert app.contains("Explain this project")
+}
+
+priv fn press_setup(mut s: TuiState, code: u32, mods: u8) {
+    assert tui_key(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }) == KEY_REDRAW
+}
+
+test "setup isolates the prompt, switches models and moves selection to the footer" {
+    let s = tui_test_state(1)
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    press_setup(mut s, 'a', 0)
+    press_setup(mut s, 'g', terminal.MOD_CTRL)
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert app.contains("Setup  /  ollama")
+    assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
+    press_setup(mut s, terminal.KEY_RIGHT, 0)
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    press_setup(mut s, terminal.KEY_LEFT, 0)
+    press_setup(mut s, terminal.KEY_ENTER, 0)
+    assert s.input == "a" && !s.busy
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert !app.row(0).contains("other")
+    assert app.row(23).contains("project")
+    assert app.row(23).contains("other · high")
+    press_setup(mut s, 'g', terminal.MOD_CTRL)
+    press_setup(mut s, 'u', terminal.MOD_CTRL)
+    press_setup(mut s, 'z', 0)
+    assert s.draft.model == "z"
+    press_setup(mut s, terminal.KEY_ESCAPE, 0)
+    assert s.settings.model == "other" && s.settings.effort == 3
+}
+
+test "both setup fields cycle at every thinking level and cancel discards edits" {
+    for level in 0..4 {
+        for field in 0..2 {
+            let s = tui_test_state(1)
+            s.settings.effort = level
+            press_setup(mut s, 'g', terminal.MOD_CTRL)
+            if field == 1 { press_setup(mut s, terminal.KEY_TAB, 0) }
+            press_setup(mut s, terminal.KEY_RIGHT, 0)
+            if field == 1 { assert s.draft.effort == (level + 1) % 4 }
+            else { assert s.draft.model == "other" }
+            press_setup(mut s, terminal.KEY_LEFT, 0)
+            assert s.draft.model == "test-model" && s.draft.effort == level
+            press_setup(mut s, terminal.KEY_ESCAPE, 0)
+            assert s.setup.is_none() && s.settings.effort == level
+        }
+    }
 }

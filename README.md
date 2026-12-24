@@ -203,6 +203,14 @@ insert the suggested prompt for editing. `--demo` opens directly on a sample con
 `Tab` cycles Ember → Crimson → Wine without losing your draft or conversation. Below 60
 columns, Crimson folds activity into the transcript.
 
+Press **Ctrl-G** to open setup. Use **↑/↓** or **Tab** to switch fields and **←/→**
+to cycle models or thinking levels. Suggestions are examples, not a list of installed models.
+On Model, **Ctrl-U** clears the name so you can type an exact ID for your current provider.
+**Enter** applies to future prompts in this TUI session; **Esc** cancels. The Ember footer
+shows the working folder, model and thinking level. `auto` leaves reasoning to the provider;
+`low`, `medium` and `high` send `reasoning_effort` (requires model support). Headless runs
+accept the same levels via `bpi run --thinking`.
+
 Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` scroll the transcript,
 `Ctrl-C` quits.
 

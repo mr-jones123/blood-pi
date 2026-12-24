@@ -126,3 +126,14 @@ test "an empty reasoning_content yields no delta" {
     let ds = t_decode(r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""},"finish_reason":null}]}"#)?
     assert ds.len() == 0
 }
+
+test "request JSON omits automatic reasoning effort and sends explicit levels" {
+    let cfg = OpenAiConfig { base_url: "", api_key: "", model: "test" }
+    let req = ChatRequest { messages: [], tools: [] }
+    assert cfg.thinking == "auto"
+    assert !request_json(cfg, req).contains("reasoning_effort")
+    for level in ["low", "medium", "high"] {
+        cfg.thinking = level.clone()
+        assert request_json(cfg, req).contains("\"reasoning_effort\":\"${level}\"")
+    }
+}
