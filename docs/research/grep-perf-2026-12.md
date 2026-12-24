@@ -1,6 +1,6 @@
 # bpi's grep tool: one pass over bytes, and how it compares with rg and bgrep (2026-12)
 
-bpi's `grep` tool is a 60-line function in `tools.blood` over `pkg/regex` and its own directory
+bpi's `grep` tool is a 60-line function in `src/tools.blood` over `pkg/regex` and its own directory
 walker; it does not call ripgrep or Blood's `bgrep`. On a 39.8 MB / 4182-file text corpus it took
 168.0 ms median; after replacing the per-line scan with one `(?m)` pass over file bytes it takes
 98.6 ms median in the same interleaved run (-41%, 1.70x), with allocations down from 564.2K to
@@ -15,7 +15,7 @@ the limiter is that it reads and scans on one thread.
 - Corpus: `/tmp/bpi-corpus`, a copy of `makora/apps` + `makora/packages` keeping `.ts`, `.tsx`,
   `.md`, `.js` and skipping `node_modules`, `dist`, `out`, `.git`: 4182 files, 39.8 MB.
 - Tool under test: `./bpi benchgrep --root /tmp/bpi-corpus -p PATTERN` (the `benchgrep`
-  subcommand in `main.blood` runs the `grep` tool once and prints `ms hits`). `rg --no-config
+  subcommand in `src/main.blood` runs the `grep` tool once and prints `ms hits`). `rg --no-config
   PATTERN /tmp/bpi-corpus` and `bgrep PATTERN /tmp/bpi-corpus` are the references.
 - Times are whole-process wall from Python `time.perf_counter`, page cache warm, four commands
   alternating in each of 9 rounds; load average 5.3 during the run (machine busy: two `node`
@@ -45,7 +45,7 @@ the limiter is that it reads and scans on one thread.
   only for specific modes: "`-z` gzip decompression is up to 1.4x faster than `rg -z`" and "a wide
   `-f` pattern set runs 4.4-5.0x faster on 50k-pattern sets".
 
-## What changed in `tools.blood`
+## What changed in `src/tools.blood`
 
 - `tool_grep` compiles `(?m)` + pattern and calls `regex.Matcher.find_bytes_at(matcher, data, pos)`
   once per match over `std.sys.Fs.read(full)` bytes, so `^`/`$` still match at line edges and there
@@ -57,14 +57,14 @@ the limiter is that it reads and scans on one thread.
   shown lossily.
 - Behaviour that changed: a pattern containing `\n` can now match across lines (before, each line
   was a separate haystack). Output format, the 100-hit cap and the message strings are unchanged.
-- Tests added in `tools_tests.blood`: `^` anchor on a non-first line, two matches on one line counted
+- Tests added in `src/tools_tests.blood`: `^` anchor on a non-first line, two matches on one line counted
   once, a binary file skipped.
 
 ## What was tried and dropped
 
 - **Threads (mantra 6).** `std.tasks.par_map` over the file list compiles, passes the tests, and is
   the obvious way to reach `rg`-class time. It does not build: `blood build blood_pi.main` rejects
-  `agent.blood:60` (`Tools.call`) with `worker_violation` - a worker reaches the `Tools` layer, and
+  `src/agent.blood:60` (`Tools.call`) with `worker_violation` - a worker reaches the `Tools` layer, and
   `Tools.Console` (used by `--context repl`) holds a linear interpreter in a `Mutex` that is not
   `Portable + Shareable`. This is the same blocker already recorded for `with_timeout`, the SIGINT
   watcher and parallel tool calls. Reverted to the sequential scan; the limiter is named, not hidden.
@@ -92,7 +92,7 @@ the limiter is that it reads and scans on one thread.
 ## Update: the tool now runs `bgrep` (same session, after the measurement above)
 
 The `grep` tool no longer scans in process by default. `service Grep { fn scan(pattern, root, sub) }`
-in `grep.blood` has two layers: `Grep.Bgrep` (one `bgrep --no-config --json -e PATTERN -- SUB`
+in `src/grep.blood` has two layers: `Grep.Bgrep` (one `bgrep --no-config --json -e PATTERN -- SUB`
 child, parsed by the pure `parse_bgrep_json`) and `Grep.Builtin` (the byte scan above). `main`
 provides `Grep.Bgrep`; if the binary is missing (`std.sys.IoError`) or `BPI_GREP_BIN` points at
 nothing, `Grep.Bgrep` falls back to the byte scan, so `bpi` still works without `bgrep`.

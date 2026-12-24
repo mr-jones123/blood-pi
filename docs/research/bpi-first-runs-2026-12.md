@@ -36,7 +36,7 @@ pi and does not talk to hosted providers yet: TLS is wired but no https endpoint
   with `std.perf.heap_allocs()` unchanged.
 - Fuzz: 25,244 cases of `blood test -k arbitrary --fuzz 2s`, no trap (the decoder fails `std.json.Bad`
   and succeeds on some inputs, never crashes).
-- Loop model (`loop_model_tests.blood`): `verify.spec<LoopModel, ...>.try_explore` -> `Proved`
+- Loop model (`src/loop_model_tests.blood`): `verify.spec<LoopModel, ...>.try_explore` -> `Proved`
   (invariants: never waiting for tools with none pending, never finished with pending tools, never
   past `max_turns`); a variant that decrements pending by two is `Violated` on
   `awaiting-tools-with-none-pending`.
@@ -64,7 +64,7 @@ by that, not by harness work (the decoder path is ~0.2 us per SSE chunk).
 - **CLI subcommand enum**: `@derive(cli.Command)` on an enum with a payload variant failed in 0.0.19
   with `[expand] rejected derive_attr: generator ... encode: malformed` (`Command_for_Command`), so
   the CLI was one `@derive(cli.Command)` struct with a positional `command`. **Fixed in 0.0.21**; the
-  CLI is now `enum Command { Run(RunArgs), Benchgrep(BenchArgs) }` (`main.blood`), `bpi <COMMAND>`
+  CLI is now `enum Command { Run(RunArgs), Benchgrep(BenchArgs) }` (`src/main.blood`), `bpi <COMMAND>`
   with a usage error on a bare `bpi`, and four parse tests in `main_tests.blood`.
 - **`walk` dependency dropped**: `pkg/walk` was replaced by a 25-line `list_files` walker over
   `std.sys.Fs.list`, which also removed `ffi: Ffi {}` from `package.blood` (6 deps instead of 7).
@@ -85,10 +85,10 @@ by that, not by harness work (the decoder path is ~0.2 us per SSE chunk).
 
 | Change | Evidence | Impact |
 |---|---|---|
-| SSE decoder is allocation-free per chunk | `openai_tests.blood` `@budget(max_heap_allocs: 0)` and the 100-chunk loop | the streaming path allocates only the transcript |
-| Streams survive arbitrary byte splits | `provider_tests.blood` "any split of an SSE fixture decodes to the same message" (8 seeds) | no dependency on chunk boundaries |
-| Interpreter keeps state and can call `llm()` | `repl_tests.blood` 6 tests | the RLM half works |
-| Loop protocol holds | `loop_model_tests.blood` `Proved` / `Violated` | the turn machine is checked, not just tested |
+| SSE decoder is allocation-free per chunk | `src/openai_tests.blood` `@budget(max_heap_allocs: 0)` and the 100-chunk loop | the streaming path allocates only the transcript |
+| Streams survive arbitrary byte splits | `src/provider_tests.blood` "any split of an SSE fixture decodes to the same message" (8 seeds) | no dependency on chunk boundaries |
+| Interpreter keeps state and can call `llm()` | `src/repl_tests.blood` 6 tests | the RLM half works |
+| Loop protocol holds | `src/loop_model_tests.blood` `Proved` / `Violated` | the turn machine is checked, not just tested |
 
 ## Next, with cost in days
 

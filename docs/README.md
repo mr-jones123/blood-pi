@@ -1,0 +1,160 @@
+# bpi
+
+A headless coding agent written in Blood 0.0.21: one binary, one OpenAI-compatible model
+endpoint, six tools plus a persistent Python interpreter, JSONL events on stdout and JSONL
+sessions on disk. Package `blood_pi` (entry `blood_pi.main`), built by `blood build
+blood_pi.main -o ./bpi`.
+
+It is a personal harness, not a pi port: no TUI, no provider logins, no extensions.
+
+## Quick start
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood-pi
+blood check && blood test
+blood build blood_pi.main -o ./bpi
+
+# one prompt, events as JSON lines on stdout
+./bpi run -p "create hello.blood that prints hi, run it, report the output" --root /tmp/work
+
+# a session you can continue
+./bpi run --session s.jsonl -p "first"
+./bpi run --session s.jsonl -p "follow up"
+
+# keep big tool results out of the transcript: they become blob_N in the interpreter
+./bpi run --context repl -p "read big.txt and summarise its first 40 lines"
+
+# time the grep tool against a directory
+./bpi benchgrep --root /tmp/bpi-corpus -p TODO     # prints e.g. "34 ms hits=23"
+```
+
+Defaults: `--base-url http://localhost:11434/v1` (ollama), `--model
+hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0`, `--api-key ollama`, `--max-turns 8`, `--root .`,
+`--tools all`, `--context full`. `--tools none` sends no tool menu.
+
+`grep` needs `bgrep` 0.1.9 on `PATH` (`~/.local/bin/bgrep` here; `brew install
+anomalyco/tap/bgrep`) or `BPI_GREP_BIN=/path/to/bgrep`. It is the only grep backend; a missing
+binary fails the call with a message saying so.
+
+## How it works
+
+```mermaid
+flowchart LR
+  P[prompt] --> L[loop]
+  L --> M[model stream]
+  M -- text --> E[JSONL events]
+  M -- tool calls --> T[tools]
+  T --> L
+  T -. repl tool .-> R[python interpreter]
+  R -- llm_query --> M
+```
+
+1. `main` parses `bpi run` flags, provides services, loads the session and appends the prompt.
+2. The loop sends the transcript and tool menu to `Llm` (OpenAI-compatible `/chat/completions`,
+   `stream: true`), which reads SSE through `Transport` and folds deltas into one
+   `AssistantMessage` (text + tool calls).
+3. Each tool call runs in `--root` through `Tools`, its result capped at 8000 bytes enters the
+   transcript, and the loop asks again until the model answers with no tool call or
+   `--max-turns` is reached.
+4. Every step is one JSON line on stdout; `--session` rewrites the transcript as JSONL after
+   the run.
+
+### Events (stdout, one JSON object per line)
+
+```json
+{"type":"text","delta":"Hi"}
+{"type":"tool_call","id":"c1","name":"read","args":"{\"path\":\"a.txt\"}"}
+{"type":"tool_result","id":"c1","name":"read","text":"...","ok":true}
+{"type":"error","message":"bpi: endpoint answered 500: ..."}
+{"type":"done","turns":2,"text":"final answer","stop":"done"}
+```
+
+`stop` is `done` or `max_turns`.
+
+### Session file (JSONL, one message per line)
+
+A message is tagged by `role`: `system`, `user`, `assistant` (`text`, `tool_calls`),
+`tool_result` (`call_id`, `name`, `text`).
+
+### Tools
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `read` | `path` | UTF-8 text, clipped to 6000 bytes |
+| `write` | `path`, `text` | creates or replaces |
+| `edit` | `path`, `old`, `new` | replaces every occurrence; `old` must exist |
+| `bash` | `command`, `timeout_ms` (default 30000) | `bash -c` in `--root`; reports exit code, stdout, stderr; non-zero exit is `ok:false` |
+| `grep` | `pattern`, `path` (subdir) | `bgrep --no-config --json`, 100 hits, 6000 bytes; output `path:line: text` |
+| `find` | `contains` | files under `--root` whose relative path contains the string, sorted, capped at 200 |
+| `repl` | `code` | only with `--context repl`: Python in a persistent interpreter, `print` captured; `llm(prompt)` asks the model (4 sub-calls per session) |
+
+Tool paths are relative to `--root` (absolute paths pass through). Tool calls run one at a time.
+
+### Context mode `repl`
+
+With `--context repl` a `python3` child stays alive for the run. `llm(prompt)` inside Python
+writes a control frame on stdout, the harness answers it with one recursive model call (no
+tools), and the interpreter keeps its namespace between calls. A tool result over 2000 bytes is
+stored as `blob_N` in that namespace and the transcript gets the handle text instead.
+
+## Files
+
+| File | Holds |
+|---|---|
+| `package.blood` | name `blood_pi`, entry `blood_pi.main`, `toolchain: "0.0.21"`, deps `http`, `http.tls`, `regex`, grants, `test_deps: verify` |
+| `src/main.blood` | `Command { Run(RunArgs), Benchgrep(BenchArgs) }` CLI, service wiring, `run_with_tools`, `run_once`, `spawn_repl`, `bench_grep` |
+| `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message`, `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
+| `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON, layer `Llm.OpenAi` |
+| `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse` |
+| `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
+| `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
+| `src/tools.blood` | `service Tools`, `local_call`, the six tools, tool schemas |
+| `src/grep.blood` | `service Grep`, `Grep.Bgrep` (bgrep child), `parse_bgrep_json` |
+| `src/events.blood` | `Event` enum, `event_line` |
+| `src/session.blood` | `load_session`, `save_session` |
+| `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console` |
+| `src/*_tests.blood` | tests beside the code they cover; `src/main_tests.blood` tests the CLI parse |
+| `docs/research/` | measurements and deviations (links below) |
+
+Everything is one Blood namespace, `blood_pi`; no file imports, names resolve by package.
+
+## Tests and checks
+
+```sh
+blood test                      # 52 tests
+blood test -k arbitrary --fuzz 2s   # fuzzed decoder/parser properties
+blood check
+blood lint                      # no findings in this package's files
+blood bench -k decode           # bench_decode_chunk, ~190 ns/iter, 0 allocs
+./bpi benchgrep --root /tmp/bpi-corpus -p TODO
+```
+
+Tests run without sockets, without a model and without bgrep where they do not need them:
+`Transport.Replay`/`Refuse` feed recorded or synthetic SSE, `Llm.Scripted` replays fixed
+answers, `std.sys.MemFs` backs filesystem tools, `std.tasks.Tasks.Deterministic` drives
+timeouts. Grep tests use real temp directories because `bgrep` reads the real filesystem.
+
+## Limits and known gaps
+
+- **Sequential tools, no per-tool timeout wrapper, no SIGINT cancel.** `with_timeout` and a
+  watcher `fork` both fail with `worker_violation`: a worker reaches the `Tools` layer, and
+  `Tools.Console` (the `repl` host) holds a linear interpreter in a `Mutex` that is not
+  `Portable + Shareable`. `bash` enforces its own `timeout_ms`; the cancel token is wired into
+  `Transport.Live` but nothing cancels it yet.
+- **Fetching a URL over https** is wired (`http.tls.Live`) but only cleartext localhost was
+  exercised; Blood's TLS is pre-alpha and unaudited.
+- **`grep` is `bgrep` only** (100 hits, 6000 bytes, no `-i`/`-F`/glob flags yet).
+- **`--context repl` blob handles** are unit-tested (`blob_1` set and read back); no live run
+  has crossed the 2000-byte threshold yet. `llm()` sub-calls get no tools and no further repl.
+- **Not checked:** Windows, WASM, a head-to-head against pi on the same model, multi-GB trees,
+  cold page caches.
+- Default model is a local 1.7B GGUF through ollama; the harness makes no attempt to pick a
+  provider or model for you.
+
+## Research notes
+
+- `docs/research/bpi-first-runs-2026-12.md` — first runs, test numbers, deviations forced by
+  Blood 0.0.19 and what 0.0.21 changed.
+- `docs/research/grep-perf-2026-12.md` — grep: own byte scan, 2x rewrite, `bgrep` adoption and
+  the interleaved numbers against `rg` and `bgrep`.
