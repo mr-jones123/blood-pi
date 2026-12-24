@@ -197,6 +197,12 @@ it without a model with `--demo`:
 
 Flags: `--provider`, `--model`, `--base-url`, `--api-key`, `--root`, `--tools`, `--context`,
 `--max-turns`, `--session` (default `/tmp/bpi-tui-<pid>.jsonl`), `-s/--style`, `--demo`.
+
+Run `./bpi tui` for the welcome screen. Type a prompt or press `→` on an empty line to
+insert the suggested prompt for editing. `--demo` opens directly on a sample conversation.
+`Tab` cycles Ember → Crimson → Wine without losing your draft or conversation. Below 60
+columns, Crimson folds activity into the transcript.
+
 Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` scroll the transcript,
 `Ctrl-C` quits.
 

@@ -135,3 +135,55 @@ test "event lines from bpi run map to UI messages" {
     assert tui_event_msg("not json") is .None
     assert tui_event_msg(r#"{"type":"reasoning","delta":"think"}"#) is .Some(.Thought { text: "think" })
 }
+
+test "welcome switches layouts and inserts an editable prompt" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    for name in ["Ember", "Crimson", "Wine"] {
+        app.draw { mut v => draw_tui(s, mut v) }
+        assert app.contains("Welcome to Blood Pi")
+        assert app.contains(name)
+        assert app.contains("Tab style")
+        assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }) == KEY_REDRAW
+    }
+    assert s.style == 1
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.input == "Explain this project"
+    assert s.caret == s.input.len()
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS })
+    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert !app.contains("Welcome to Blood Pi")
+    assert app.contains("Explain this project")
+}
+
+test "crimson keeps conversation visible through a long run of tools" {
+    let s = tui_test_state(2)
+    for i in 0..40 {
+        s.rows.push(TuiRow { kind: 3, text: "read file $i" })
+    }
+    let app = tui.TestApp.new<TuiMsg>(100, 16)
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert app.contains("read file 39")
+    assert app.contains("you  create hello.blood")
+    assert app.contains("bpi  I wrote")
+    s.scroll = 20
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert app.contains("bpi  I wrote")
+}
+
+test "ember welcome fits the red cell above the prompt at both sizes" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert app.contains("⢴⣽⢿⣿⢿⢽⠝⠅")
+    assert app.contains("Welcome to Blood Pi")
+    assert app.contains("message bpi")
+    app.resize(40, 16)
+    app.draw { mut v => draw_tui(s, mut v) }
+    assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
+    assert app.contains("Welcome to Blood Pi")
+    assert app.contains("Explain this project")
+}

@@ -21,7 +21,7 @@ pub fn palette_of(style: u64) -> Palette {
             panel: tui.Color.hex(0x240a10),
             accent: tui.Color.hex(0xe01b24),
             bright: tui.Color.hex(0xff6b7a),
-            dim: tui.Color.hex(0x8a3545),
+            dim: tui.Color.hex(0xc77f89),
             text: tui.Color.hex(0xf3e3e5),
             ok: tui.Color.hex(0xffa070),
             err: tui.Color.hex(0xff3355),
@@ -31,8 +31,8 @@ pub fn palette_of(style: u64) -> Palette {
             bg: tui.Color.hex(0x0e0708),
             panel: tui.Color.hex(0x0e0708),
             accent: tui.Color.hex(0xb01e3a),
-            bright: tui.Color.hex(0xd94a5a),
-            dim: tui.Color.hex(0x7a3345),
+            bright: tui.Color.hex(0xf27180),
+            dim: tui.Color.hex(0xb77884),
             text: tui.Color.hex(0xe8d6d8),
             ok: tui.Color.hex(0xe0a080),
             err: tui.Color.hex(0xe03050),
@@ -43,7 +43,7 @@ pub fn palette_of(style: u64) -> Palette {
             panel: tui.Color.hex(0x2a1010),
             accent: tui.Color.hex(0xff5555),
             bright: tui.Color.hex(0xff8a5c),
-            dim: tui.Color.hex(0x8a4a4a),
+            dim: tui.Color.hex(0xc08480),
             text: tui.Color.hex(0xf5e6e0),
             ok: tui.Color.hex(0xffb37a),
             err: tui.Color.hex(0xff2e4d),
@@ -197,6 +197,11 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 if code == 'c' { return KEY_QUIT }
                 return KEY_NONE
             }
+            if code == terminal.KEY_TAB && mods == 0 {
+                s.style = if s.style == 3 { 1 } else { s.style + 1 }
+                s.scroll = 0
+                return KEY_REDRAW
+            }
             if code == terminal.KEY_ENTER {
                 let text = s.input.trim().clone()
                 if text.len() == 0 || s.busy { return KEY_NONE }
@@ -222,6 +227,11 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 return KEY_REDRAW
             }
             if code == terminal.KEY_RIGHT {
+                if s.rows.is_empty() && s.input.is_empty() {
+                    s.input = starter(s.style)
+                    s.caret = s.input.len()
+                    return KEY_REDRAW
+                }
                 if s.caret < s.input.len() { s.caret = next_boundary(s.input, s.caret) }
                 return KEY_REDRAW
             }
@@ -366,13 +376,76 @@ fn row_line(kind: u8, text: str, style: u64) -> str {
 }
 
 /// Transcript window: the rows that fit, scrolled by `s.scroll` from the tail.
-priv fn window(s: TuiState, visible: u64) -> (u64, u64) {
-    let total = s.rows.len()
+priv fn window(total: u64, scroll: u64, visible: u64) -> (u64, u64) {
     let max_scroll = if total > visible { total - visible } else { 0 }
-    let off = if s.scroll > max_scroll { max_scroll } else { s.scroll }
+    let off = if scroll > max_scroll { max_scroll } else { scroll }
     let first = max_scroll - off
     let last = if first + visible < total { first + visible } else { total }
     (first, last)
+}
+
+priv fn starter(style: u64) -> str {
+    if style == 2 { "Review my changes" } else if style == 3 { "Find the entry point" } else { "Explain this project" }
+}
+
+/// Bayer-dithered red cell, packed into 2×4 braille dots per terminal cell.
+priv fn ember_cell(mut v: tui.View<TuiMsg>, large: bool) {
+    if large {
+        v.text("⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⢀⢀⢄⢄⢄⢄⢄⢀⠀⠀⠀⠀⠀⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xff8978) })
+        v.text("⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⢤⢴⢴⣽⢿⣽⢿⣽⢿⢽⢿⢽⢽⢵⢕⢕⢕⢄⠄⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xff796b) })
+        v.text("⠀⠀⠀⠀⠀⢀⢠⣴⢿⣽⢿⢽⢿⢽⢟⢽⠝⢝⠝⢽⢝⢽⢽⢽⢿⢽⢝⢕⠕⠅⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xff695e) })
+        v.text("⠀⠀⠀⢀⢴⣽⢿⣽⢿⢽⠝⠝⠝⠅⠕⠅⠁⠅⠕⠅⠕⢕⢝⢽⢝⢽⢿⢽⢕⠅⠅⠀", tui.TextOptions { foreground: tui.Color.hex(0xff6056) })
+        v.text("⠀⠀⢴⣽⢿⣿⢿⢽⠝⠅⠅⠅⠁⠀⠁⠄⠅⢅⠅⠅⠕⢕⢕⢕⢝⢽⢿⢽⢝⠅⠁⠄", tui.TextOptions { foreground: tui.Color.hex(0xff5550) })
+        v.text("⠀⢼⢿⣽⢿⢽⢝⢕⠕⠅⠁⠄⠁⠄⠕⢕⠕⢕⠕⢅⠕⢕⢕⢵⢽⢽⢝⢕⠕⠅⠁⠄", tui.TextOptions { foreground: tui.Color.hex(0xff4946) })
+        v.text("⢘⢽⢿⣽⢿⢽⢝⢕⠕⠅⠅⠄⠁⠅⠕⠅⠕⢅⢕⢕⢕⢵⢽⢽⢽⢽⠝⠅⠁⠄⠁⠀", tui.TextOptions { foreground: tui.Color.hex(0xfa4140) })
+        v.text("⠘⢽⢽⢽⢿⣽⢽⢵⢕⢕⢕⢅⢕⢅⢕⢕⢕⢵⢝⢵⢽⢽⢝⢝⠝⠅⠁⠄⠁⠅⠁⠀", tui.TextOptions { foreground: tui.Color.hex(0xed3738) })
+        v.text("⠀⢵⢝⢽⢽⢽⢿⢽⢿⢽⢽⢵⢽⢵⢽⢽⢽⢽⢟⢽⠝⠕⠑⠁⠅⠅⠁⠅⠁⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xdd2d32) })
+        v.text("⠀⠐⢝⢵⢝⢕⠝⢝⠝⢝⠝⢝⠝⠝⠝⠝⠝⢅⠁⠅⠕⠄⠅⠅⠁⠁⠁⠀⠀⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xca2630) })
+        v.text("⠀⠀⠀⠑⠝⢕⢝⢕⢕⢕⠕⢕⠕⢕⠕⢅⠕⠅⠕⠅⠅⠁⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xb9202a) })
+        v.text("⠀⠀⠀⠀⠀⠀⠀⠁⠑⠑⠑⠁⠑⠁⠑⠁⠁⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xaa1924) })
+    } else {
+        v.text("⠀⠀⠀⠀⠀⠀⢀⢀⢀⢤⢤⢴⢔⢴⢄⢄⠄⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xff8978) })
+        v.text("⠀⠀⠀⢠⢴⣼⢿⢽⠟⠝⠝⢝⠝⢽⢿⢽⢽⢕⠄⠀", tui.TextOptions { foreground: tui.Color.hex(0xff695e) })
+        v.text("⠀⢠⢾⣽⢟⠝⠝⠅⠁⠅⠁⠅⠕⢕⢝⢽⢽⢕⠅⠀", tui.TextOptions { foreground: tui.Color.hex(0xff5550) })
+        v.text("⢰⢽⢿⢽⢕⠅⠁⠄⠑⠕⠕⢅⢕⢵⢽⢽⠝⠅⠁⠅", tui.TextOptions { foreground: tui.Color.hex(0xfa4140) })
+        v.text("⢘⢽⢿⢽⢽⢵⢕⢅⢕⢵⢕⢵⢽⢽⠝⠅⠅⠄⠁⠀", tui.TextOptions { foreground: tui.Color.hex(0xed3738) })
+        v.text("⠈⢱⢝⢝⢝⠝⠝⠝⠝⢝⠝⢅⠅⠅⠄⠅⠁⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xca2630) })
+        v.text("⠀⠀⠈⠑⠑⠑⠕⠕⠕⠅⠑⠁⠁⠁⠀⠀⠀⠀⠀⠀", tui.TextOptions { foreground: tui.Color.hex(0xaa1924) })
+    }
+}
+
+priv fn welcome(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
+    let large = v.width() >= 38 && v.height() >= 23
+    let show_cell = v.height() >= 16
+    let compact = v.width() < 66 || v.height() < 17
+    let title = tui.TextOptions { foreground: p.text, bold: true }
+    let accent = tui.TextOptions { foreground: p.bright, bold: true }
+    let hint = tui.TextOptions { foreground: p.dim }
+    let align: tui.Align = if s.style == 1 { .Center } else { .Start }
+    v.col(tui.Box { width: .Fill, height: .Fill, align, justify: .Center, padding: .x(1) }) { mut v =>
+        if s.style == 1 {
+            if show_cell {
+                ember_cell(mut v, large)
+                v.spacer(.fixed(1), .fixed(1))
+            }
+        } else if !compact {
+            if s.style == 2 {
+                v.text("01  /  NEW SESSION", accent)
+                v.text("━━━━━━━━━━━━━━━━━━━━━━━━━━━━", tui.TextOptions { foreground: p.accent })
+            } else {
+                v.text("π  /  wine", accent)
+            }
+            v.spacer(.fixed(1), .fixed(1))
+        }
+        v.text("Welcome to Blood Pi", title)
+        if !compact { v.spacer(.fixed(1), .fixed(1)) }
+        if s.input.is_empty() {
+            v.text("→  ${starter(s.style)}", accent)
+            if !compact { v.text("Right to insert, or type your own prompt", hint) }
+        } else {
+            v.text("Enter to send", hint)
+        }
+    }
 }
 
 /// Prototype 1: ember. Header bar, transcript, rounded input box, status bar.
@@ -382,20 +455,21 @@ priv fn draw_ember(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     let visible = if h > 6 { h - 6 } else { 2 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
-            v.text("◆ bpi", tui.TextOptions { foreground: p.accent, bold: true })
+            v.text("◆ bpi  /  Ember", tui.TextOptions { foreground: p.accent, bold: true })
             v.text("  ${s.header}", tui.TextOptions { foreground: p.dim })
             v.spacer(.Fill, .fixed(1))
             v.text("${status_text(s)}", tui.TextOptions { foreground: p.bright, bold: true })
         }
         v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), gap: 0 }) { mut v =>
-            let (first, last) = window(s, visible)
+            if s.rows.is_empty() { welcome(s, mut v, p) }
+            let (first, last) = window(s.rows.len(), s.scroll, visible)
             for i in first..last {
                 v.text(clip_chars(row_line(s.rows[i].kind, s.rows[i].text, 1), w - 3), tui.TextOptions { foreground: row_color(s.rows[i].kind, p), bold: s.rows[i].kind == 0, dim: s.rows[i].kind == 2 })
             }
         }
         v.box(tui.Box { width: .Fill, height: .fixed(3), padding: .x(1), background: p.bg }) { mut v =>
             let empty = s.input.len() == 0
-            let shown = if empty { "message bpi · Enter send · Ctrl-C quit" } else { s.input.clone() }
+            let shown = if empty { "message bpi · Enter send · Tab style · Ctrl-C quit" } else { s.input.clone() }
             v.input_box("prompt", shown, tui.InputOptions {
                 foreground: p.text,
                 background: p.panel,
@@ -411,7 +485,7 @@ priv fn draw_ember(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
             v.text("${s.turns} turns · ${s.rows.len()} rows", tui.TextOptions { foreground: p.dim })
             v.spacer(.Fill, .fixed(1))
-            v.text("PgUp PgDn scroll", tui.TextOptions { foreground: p.dim })
+            v.text("Tab style · PgUp PgDn scroll", tui.TextOptions { foreground: p.dim })
         }
     }
 }
@@ -423,36 +497,42 @@ priv fn draw_crimson(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     let visible = if h > 7 { h - 7 } else { 2 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.accent, padding: .x(1) }) { mut v =>
-            v.text("BPI", tui.TextOptions { foreground: p.bg, bold: true })
+            v.text("BPI  /  Crimson", tui.TextOptions { foreground: p.bg, bold: true })
             v.text("  ${s.header}", tui.TextOptions { foreground: p.bg })
             v.spacer(.Fill, .fixed(1))
             v.text("${status_text(s)}", tui.TextOptions { foreground: p.bg, bold: true })
         }
+        let split = w >= 60
+        let side = if split { w * 34 / 100 } else { 0 }
+        let chat: Vec<u64> = []
+        let activity: Vec<u64> = []
+        for i in 0..s.rows.len() {
+            if !split || s.rows[i].kind <= 2 { chat.push(i) } else { activity.push(i) }
+        }
         v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            v.col(tui.Box { width: .Percent { percent: 34 }, height: .Fill, background: p.panel, padding: .x(1), gap: 0 }) { mut v =>
-                v.text("ACTIVITY", tui.TextOptions { foreground: p.accent, bold: true })
-                let acts: Vec<str> = []
-                for r in s.rows {
-                    if r.kind >= 3 { acts.push(r.text.clone()) }
-                }
-                let from = if acts.len() > visible { acts.len() - visible } else { 0 }
-                for i in from..acts.len() {
-                    v.text(clip_chars(acts[i].clone(), w * 34 / 100 - 3), tui.TextOptions { foreground: p.bright, dim: true })
+            if split {
+                v.col(tui.Box { width: .fixed(side.to_u16()), height: .Fill, background: p.panel, padding: .x(1) }) { mut v =>
+                    v.text("ACTIVITY", tui.TextOptions { foreground: p.bright, bold: true })
+                    if activity.is_empty() { v.text("No tool calls yet", tui.TextOptions { foreground: p.dim }) }
+                    let (first, last) = window(activity.len(), 0, visible)
+                    for i in first..last {
+                        let r = s.rows[activity[i]]
+                        v.text(clip_chars(r.text, side - 3), tui.TextOptions { foreground: row_color(r.kind, p) })
+                    }
                 }
             }
-            v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), gap: 0 }) { mut v =>
-                let (first, last) = window(s, visible)
+            v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1) }) { mut v =>
+                if s.rows.is_empty() { welcome(s, mut v, p) }
+                let (first, last) = window(chat.len(), s.scroll, visible)
                 for i in first..last {
-                    let k = s.rows[i].kind
-                    if k <= 2 {
-                        v.text(clip_chars(row_line(k, s.rows[i].text, 2), w - 3 - (w * 34 / 100)), tui.TextOptions { foreground: row_color(k, p), bold: k == 0, dim: k == 2 })
-                    }
+                    let r = s.rows[chat[i]]
+                    v.text(clip_chars(row_line(r.kind, r.text, 2), w - side - 3), tui.TextOptions { foreground: row_color(r.kind, p), bold: r.kind == 0 })
                 }
             }
         }
         v.box(tui.Box { width: .Fill, height: .fixed(3), padding: .x(1), background: p.bg }) { mut v =>
             let empty = s.input.len() == 0
-            let shown = if empty { "message bpi · Enter send · Ctrl-C quit" } else { s.input.clone() }
+            let shown = if empty { "message bpi · Enter send · Tab style · Ctrl-C quit" } else { s.input.clone() }
             v.input_box("prompt", shown, tui.InputOptions {
                 foreground: p.text,
                 background: p.panel,
@@ -474,9 +554,10 @@ priv fn draw_wine(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
     let h: u64 = v.height().to_u64()
     let visible = if h > 4 { h - 4 } else { 2 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, padding: .x(1), gap: 0 }) { mut v =>
-        v.text("bpi · ${s.header} · ${status_text(s)}", tui.TextOptions { foreground: p.dim })
+        v.text("bpi · Wine · ${s.header} · ${status_text(s)}", tui.TextOptions { foreground: p.dim })
         v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
-            let (first, last) = window(s, visible)
+            if s.rows.is_empty() { welcome(s, mut v, p) }
+            let (first, last) = window(s.rows.len(), s.scroll, visible)
             for i in first..last {
                 let k = s.rows[i].kind
                 v.text(clip_chars(row_line(k, s.rows[i].text, 3), w - 3), tui.TextOptions { foreground: row_color(k, p), bold: k == 0, dim: k == 2 || k == 3 || k == 4 })
@@ -491,13 +572,17 @@ priv fn draw_wine(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette) {
             }
             v.text("▌", tui.TextOptions { foreground: p.accent })
         }
-        v.text("Enter send · PgUp PgDn scroll · Ctrl-C quit · ${s.turns} turns", tui.TextOptions { foreground: p.dim })
+        v.text("Tab style · Enter send · PgUp PgDn scroll · Ctrl-C quit · ${s.turns} turns", tui.TextOptions { foreground: p.dim })
     }
 }
 
 /// Draws the chosen prototype.
 pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     let p = palette_of(s.style)
+    if v.width() < 26 || v.height() < 9 {
+        v.text("Resize to 26×9 · Ctrl-C", tui.TextOptions { foreground: p.bright })
+        return
+    }
     if s.style == 2 { draw_crimson(s, mut v, p) } else if s.style == 3 { draw_wine(s, mut v, p) } else { draw_ember(s, mut v, p) }
 }
 
@@ -544,7 +629,7 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
         busy: false,
         status: if a.demo { "demo" } else { "ready" },
         turns: if a.demo { 2 } else { 0 },
-        style: a.style,
+        style: if a.style == 2 || a.style == 3 { a.style } else { 1 },
         scroll: 0,
         header: "${a.provider} · ${ep.model}",
         pending: "",
