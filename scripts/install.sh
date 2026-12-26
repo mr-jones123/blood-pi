@@ -1,13 +1,13 @@
 #!/bin/sh
 # Install a prebuilt bpi binary from GitHub Releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/blood-pi/HEAD/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/mr-jones123/blood-pi/HEAD/scripts/install.sh | sh
 #
 # Set BPI_REPO=owner/repo to point at another repository, or BPI_VERSION=v0.1.0
 # to pin a release (default: latest). Installs into ~/.local/bin unless BPI_BIN_DIR is set.
 set -eu
 
-repo="${BPI_REPO:-OWNER/blood-pi}"
+repo="${BPI_REPO:-mr-jones123/blood-pi}"
 version="${BPI_VERSION:-latest}"
 bin_dir="${BPI_BIN_DIR:-$HOME/.local/bin}"
 os=$(uname -s)

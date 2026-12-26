@@ -36,10 +36,10 @@ A final job downloads all artifacts and creates the GitHub release with `gh rele
 
 ## Installing
 
-Easiest: run the install script from your fork/repo (replace `OWNER`):
+Easiest: run the install script from your fork/repo (replace `mr-jones123`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/blood-pi/HEAD/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mr-jones123/blood-pi/HEAD/scripts/install.sh | sh
 ```
 
 It detects Darwin arm64 / Linux x86-64 / Linux arm64, downloads the archive and its `.sha256`,
@@ -50,8 +50,8 @@ Manual install:
 
 ```sh
 tag=v0.1.0
-curl -fsLO "https://github.com/OWNER/blood-pi/releases/download/$tag/bpi-darwin-arm64.tar.gz"
-curl -fsLO "https://github.com/OWNER/blood-pi/releases/download/$tag/bpi-darwin-arm64.tar.gz.sha256"
+curl -fsLO "https://github.com/mr-jones123/blood-pi/releases/download/$tag/bpi-darwin-arm64.tar.gz"
+curl -fsLO "https://github.com/mr-jones123/blood-pi/releases/download/$tag/bpi-darwin-arm64.tar.gz.sha256"
 shasum -a 256 -c bpi-darwin-arm64.tar.gz.sha256
 tar -xzf bpi-darwin-arm64.tar.gz
 install bpi-darwin-arm64/bpi ~/.local/bin/bpi

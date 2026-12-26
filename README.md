@@ -84,7 +84,7 @@ verify its `.sha256` — see `docs/releasing.md`. Pushing a `v*` tag builds, run
 `blood test` and creates the release.
 
 ```sh
-BPI_REPO=OWNER/blood-pi sh scripts/install.sh
+BPI_REPO=mr-jones123/blood-pi sh scripts/install.sh
 ```
 
 ## How it works
