@@ -1,11 +1,21 @@
 # bpi
 
-A headless coding agent written in Blood 0.0.21: one binary, one OpenAI-compatible model
-endpoint, six tools plus a persistent Python interpreter, JSONL events on stdout and JSONL
-sessions on disk. Package `blood_pi` (entry `blood_pi.main`), built by `blood build
-blood_pi.main -o ./bpi`.
+A coding agent written in Blood 0.0.21: one native binary, one OpenAI-compatible model endpoint
+(ollama, deepseek), seven tools plus a persistent Python interpreter, JSONL events on stdout,
+JSONL sessions on disk, and a red TUI. Package `blood_pi` (entry `blood_pi.main`), built by
+`blood build blood_pi.main -o ./bpi`.
 
-It is a personal harness, not a pi port: no TUI, no provider logins, no extensions.
+Beyond the original harness it now has: a warm in-process search index (`bpi search`), a `read`
+tool with line paging and image attachments resized via `pkg/image`, a model-capability table,
+tool scoping (`--tools list`), a process supervisor, `@budget` regression tests, C-ABI exports,
+and `bpi login` (OAuth PKCE for Anthropic Claude and OpenAI Codex).
+
+Docs for the new pieces:
+
+- `docs/search-index.md` — `bpi search` warm workspace index and its measurements
+- `docs/tools-and-capabilities.md` — read paging/images, model caps, tool scope, supervisor, budgets, C API
+- `docs/login.md` — `bpi login` OAuth flows and what is still missing
+- `docs/research/read-tool-compare-2026-12.md` — pi vs bpi `read` comparison
 
 ## Quick start
 
@@ -38,6 +48,16 @@ bpi tui --style 2 --provider deepseek
 
 # time the grep tool against a directory
 ./bpi benchgrep --root /tmp/bpi-corpus -p TODO     # prints e.g. "34 ms hits=23"
+
+# warm in-process search (see docs/search-index.md)
+./bpi search --root /tmp/bpi-corpus --pattern TODO
+
+# restrict tools to an allowlist
+./bpi run --tools read,grep,find -p "find the retry helper"
+
+# OAuth login (see docs/login.md)
+./bpi login --provider anthropic
+./bpi login --provider openai-codex
 ```
 
 `--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
@@ -48,8 +68,9 @@ table). `--base-url`, `--model` and `--api-key` override the provider's values w
 | `ollama` | `http://localhost:11434/v1` | `hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0` | none |
 | `deepseek` | `https://api.deepseek.com` | `deepseek-flash` (also `deepseek-v4-pro`) | `DEEPSEEK_API_KEY` |
 
-Other defaults: `--max-turns 8`, `--root .`, `--tools all`, `--context full`; `--tools none`
-sends no tool menu. A missing key or an unknown provider exits 2 with a message naming what to set.
+Other defaults: `--max-turns 8`, `--root .`, `--tools all`, `--context full`. `--tools` takes
+`all`, `none`, or a comma list (`read,write,edit,bash,grep,find,repl`); allowed tools are the
+only ones in the model's menu and the tool host refuses any other call. A missing key or an unknown provider exits 2 with a message naming what to set.
 
 `grep` needs `bgrep` 0.1.9 on `PATH` (`~/.local/bin/bgrep` here; `brew install
 anomalyco/tap/bgrep`) or `BPI_GREP_BIN=/path/to/bgrep`. It is the only grep backend; a missing
@@ -121,20 +142,24 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 
 | File | Holds |
 |---|---|
-| `package.blood` | name `blood_pi`, entry `blood_pi.main`, `toolchain: "0.0.21"`, deps `http`, `http.tls`, `regex`, grants, `test_deps: verify` |
-| `src/main.blood` | `Command { Run(RunArgs), Benchgrep(BenchArgs) }` CLI, service wiring, `run_with_tools`, `run_once`, `spawn_repl`, `bench_grep` |
-| `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message`, `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
-| `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON, layer `Llm.OpenAi` |
+| `package.blood` | name `blood_pi`, entry `blood_pi.main`, `toolchain: "0.0.21"`, deps `http`, `http.tls`, `regex`, `tui`, `image`, `ffi: Ffi { symbols: ["bpi_*"] }`, grants, `test_deps: verify` |
+| `src/main.blood` | `Command { Run, Benchgrep, Search, Login, Providers, Tui }` CLI, service wiring, `run_with_tools`, `run_once`, `spawn_repl`, `bench_grep`, `search_cmd` |
+| `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message` (with `ImagePart` on tool results), `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
+| `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON (image parts as a follow-up `user` message), layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
-| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines` |
+| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
 | `src/tui_app.blood` | the TUI: `Palette` (three red styles), `TuiState`/`TuiMsg`, `tui_apply`, `tui_key`, `tui_event`, worker that spawns `bpi run`, `draw_tui`, `run_tui` |
 | `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
 | `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
-| `src/tools.blood` | `service Tools`, `local_call`, the six tools, tool schemas |
+| `src/tools.blood` | `service Tools`, `local_call` / `local_call_with`, the six tools (read with paging + image normalisation), `image_mime_of`, `tool_selection`, `tool_specs_selected`, `Tools.LocalScoped(names, caps)` |
 | `src/grep.blood` | `service Grep`, `Grep.Bgrep` (bgrep child), `parse_bgrep_json` |
+| `src/search_index.blood` | `SearchIndex` warm in-process index: `build`, `search`, `refresh`; `bpi search` |
+| `src/supervisor.blood` | process supervisor: `LineLog`, `RunState`, `supervise`, `drain_ready`, `stop`, `reap` |
+| `src/capi.blood` | `@export` C-ABI functions (`bpi_capi_version`, `bpi_tool_count`, `bpi_trimmed_len`) |
+| `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, token bodies/parsing, token store |
 | `src/events.blood` | `Event` enum, `event_line` |
 | `src/session.blood` | `load_session`, `save_session` |
-| `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console` |
+| `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console(repl, context_repl, names, caps)` |
 | `src/*_tests.blood` | tests beside the code they cover; `src/main_tests.blood` tests the CLI parse |
 | `docs/research/` | measurements and deviations (links below) |
 
@@ -203,7 +228,7 @@ ctypes it returned version 1, 7 tools, and trimmed length 2 for `"  hi  "`.
 ## Tests and checks
 
 ```sh
-blood test                      # 52 tests
+blood test                      # 99 tests
 blood test -k arbitrary --fuzz 2s   # fuzzed decoder/parser properties
 blood check
 blood lint                      # no findings in this package's files
@@ -225,8 +250,15 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   `Transport.Live` but nothing cancels it yet.
 - **https** is exercised against `https://api.deepseek.com` through `http.tls.Live` (streaming,
   tool calls, reasoning deltas). Blood's TLS is pre-alpha and unaudited; nothing else over TLS
-  was tested. Only two providers exist: `ollama` and `deepseek`. No Anthropic Messages adapter,
-  no logins, no OAuth.
+  was tested. Only two providers exist: `ollama` and `deepseek`; no Anthropic Messages adapter.
+- **OAuth login (`bpi login`)** stores tokens for `anthropic` and `openai-codex` (paste-the-redirect
+  flow, PKCE S256), but no callback server, refresh, device-code or `agy` delegation, and `run`
+  does not use the stored tokens yet — see `docs/login.md`.
+- **Images**: `read` attaches one image per call resized via `pkg/image` by `caps_of`; only
+  `deepseek-flash` has a known row (the `images` flag is not yet used to warn on text-only models).
+- **Search index**: `bpi search` exists and is 6.7x faster than spawning `bgrep`, but the agent's
+  `grep` tool still spawns `bgrep`; wiring an indexed `Grep` layer is next.
+- **Process supervisor** is a module with tests; the TUI's turn cancellation does not use it yet.
 - **`grep` is `bgrep` only** (100 hits, 6000 bytes, no `-i`/`-F`/glob flags yet).
 - **`--context repl` blob handles** are unit-tested (`blob_1` set and read back); no live run
   has crossed the 2000-byte threshold yet. `llm()` sub-calls get no tools and no further repl.
@@ -241,6 +273,8 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   Blood 0.0.19 and what 0.0.21 changed.
 - `docs/research/grep-perf-2026-12.md` — grep: own byte scan, 2x rewrite, `bgrep` adoption and
   the interleaved numbers against `rg` and `bgrep`.
+- `docs/research/read-tool-compare-2026-12.md` — pi 1.11.0 vs bpi `read` (paging, truncation, images).
+- `docs/search-index.md`, `docs/tools-and-capabilities.md`, `docs/login.md` — the new features above.
 
 
 ## TUI (`bpi tui`)
@@ -276,7 +310,7 @@ channel and spawns `bpi run --session <file> ... -p <prompt>` (the same binary, 
 `std.sys.Process.self_path()`), reads its JSONL event lines, and sends `TuiMsg` values to the UI
 over a channel plus a terminal wake. Everything about providers, tools, `--context repl` and
 sessions is therefore the `bpi run` behaviour; the TUI only draws. `tui` comes from `pkg/tui` +
-`pkg/terminal` (manifest has `ffi: Ffi {}`, the `tui` dep and its grant).
+`pkg/terminal` (the manifest has `ffi: Ffi { symbols: ["bpi_*"] }`, the `tui` dep and its grant).
 
 Draw tests use `tui.TestApp` headless (`src/tui_app_tests.blood`): all three palettes render,
 turn colors follow model boundaries, deltas coalesce, keys edit/submit/quit, and event lines map
