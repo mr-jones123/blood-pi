@@ -76,6 +76,17 @@ only ones in the model's menu and the tool host refuses any other call. A missin
 anomalyco/tap/bgrep`) or `BPI_GREP_BIN=/path/to/bgrep`. It is the only grep backend; a missing
 binary fails the call with a message saying so.
 
+## Install and release
+
+Prebuilt binaries are published to GitHub Releases by `.github/workflows/release.yml` (macOS
+arm64, Linux x86-64, Linux arm64): install with `scripts/install.sh` or download an archive and
+verify its `.sha256` — see `docs/releasing.md`. Pushing a `v*` tag builds, runs `blood check` +
+`blood test` and creates the release.
+
+```sh
+BPI_REPO=OWNER/blood-pi sh scripts/install.sh
+```
+
 ## How it works
 
 ```mermaid

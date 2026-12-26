@@ -1,0 +1,97 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            archive: darwin-arm64
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            archive: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            archive: linux-arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld git curl
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Build bgrep for the test suite
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          git clone --depth 1 --branch v0.0.21 https://github.com/anomalyco/blood.git /tmp/blood-src
+          mkdir -p /tmp/bin
+          (cd /tmp/blood-src/apps/bgrep && blood build bgrep.main -o /tmp/bin/bgrep)
+          echo "/tmp/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          export PATH="$HOME/.blood/bin:/tmp/bin:$PATH"
+          blood check
+          blood test
+
+      - name: Build bpi
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build blood_pi.main -o bpi
+          chmod +x bpi
+
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bpi-${{ matrix.archive }}"
+          staging="dist/$name"
+          mkdir -p "$staging"
+          cp bpi README.md "$staging/"
+          cp -R docs "$staging/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+          if command -v sha256sum >/dev/null; then
+            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bpi-${{ matrix.archive }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes --title "bpi $tag"
