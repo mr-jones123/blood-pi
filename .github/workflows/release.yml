@@ -37,6 +37,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
+          blood toolchain install 0.0.21
 
       - name: Build bgrep for the test suite
         run: |
