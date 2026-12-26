@@ -51,6 +51,7 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:/tmp/bin:$PATH"
           export BLOOD_TOOLCHAIN=0.0.21
+          blood pkg fetch
           blood check
           blood test
 
