@@ -237,3 +237,32 @@ test "a scoped tool host refuses tools outside its allowlist" {
         assert !found
     }
 }
+
+test "read attaches an image as a data URL and still refuses non-UTF-8 binary" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, Grep.Bgrep, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]
+        std.sys.Fs.write("work/pic.png", png)?
+        let r = t_call("read", r#"{"path":"pic.png"}"#, "work")?
+        assert r.ok
+        assert r.text == "image image/png, 11 bytes"
+        assert r.images.len() == 1
+        assert r.images[0].mime == "image/png"
+        assert r.images[0].data_url.starts_with("data:image/png;base64,")
+        let junk: Vec<u8> = [0xFF, 0xFE, 0xFD]
+        std.sys.Fs.write("work/junk.bin", junk)?
+        let bad = t_call("read", r#"{"path":"junk.bin"}"#, "work")?
+        assert !bad.ok
+        assert bad.text == "junk.bin is not UTF-8 text"
+        assert bad.images.len() == 0
+    }
+}
+
+test "image magic bytes are sniffed for the five formats" {
+    assert image_mime_of([0x89, 0x50, 0x4E, 0x47]) is .Some("image/png")
+    assert image_mime_of([0xFF, 0xD8, 0xFF, 0xE0]) is .Some("image/jpeg")
+    assert image_mime_of(std.bytes.of_str("GIF89a")) is .Some("image/gif")
+    assert image_mime_of(std.bytes.of_str("RIFFxxxxWEBPVP8 ")) is .Some("image/webp")
+    assert image_mime_of(std.bytes.of_str("BM6")) is .Some("image/bmp")
+    assert image_mime_of(std.bytes.of_str("hello")) is .None
+}

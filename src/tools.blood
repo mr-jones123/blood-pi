@@ -5,6 +5,7 @@ namespace blood_pi
 pub struct ToolOutcome {
     text: str
     ok: bool
+    images: Vec<ImagePart> = []
 }
 
 /// Why a tool could not run at all.
@@ -195,10 +196,35 @@ priv fn list_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } 
     }
 }
 
+/// Largest image file `read` will attach to a tool result.
+pub const MAX_IMAGE_BYTES: u64 = 5_000_000
+
+/// The MIME type of an image from its magic bytes (PNG, JPEG, GIF, WebP, BMP).
+pub fn image_mime_of(data: [u8]) -> Option<str> {
+    if data.len() >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 { return .Some("image/png") }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF { return .Some("image/jpeg") }
+    if data.len() >= 4 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' { return .Some("image/gif") }
+    if data.len() >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' { return .Some("image/webp") }
+    if data.len() >= 2 && data[0] == 'B' && data[1] == 'M' { return .Some("image/bmp") }
+    .None
+}
+
 priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let full = at(root, a.path)
-    let text = try { std.sys.Fs.read_text(full)? } catch {
+    let bytes = try { std.sys.Fs.read(full)? } catch {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
+    }
+    if image_mime_of(bytes) is .Some(mime) {
+        if bytes.len() > MAX_IMAGE_BYTES { return fail_text("${a.path} is ${bytes.len()} bytes; images over ${MAX_IMAGE_BYTES} bytes are not attached") }
+        let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+        let data_url = "data:${mime};base64,${b64}"
+        return ToolOutcome {
+            text: "image ${mime}, ${bytes.len()} bytes",
+            ok: true,
+            images: [ImagePart { mime, data_url }],
+        }
+    }
+    let text = try { std.text.from_utf8(bytes)? } catch {
         std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
     }
     if a.offset <= 1 && a.limit == 0 { return ok_text(clip(text, MAX_OUT)) }

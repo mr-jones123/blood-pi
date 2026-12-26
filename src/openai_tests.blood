@@ -137,3 +137,25 @@ test "request JSON omits automatic reasoning effort and sends explicit levels" {
         assert request_json(cfg, req).contains("\"reasoning_effort\":\"${level}\"")
     }
 }
+
+test "tool result images ride as a follow-up user image_url message" {
+    let cfg = OpenAiConfig { base_url: "", api_key: "", model: "test" }
+    let req = ChatRequest {
+        messages: [
+            Message.User { text: "look" },
+            Message.ToolResult {
+                call_id: "c1",
+                name: "read",
+                text: "image image/png, 11 bytes",
+                images: [ImagePart { mime: "image/png", data_url: "data:image/png;base64,AAAA" }],
+            },
+        ],
+        tools: [],
+    }
+    let body = request_json(cfg, req)
+    assert body.contains(r#""role":"tool""#)
+    assert body.contains(r#""tool_call_id":"c1""#)
+    assert body.contains(r#""role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]"#)
+    let req2 = ChatRequest { messages: [Message.ToolResult { call_id: "c1", name: "read", text: "plain" }], tools: [] }
+    assert !request_json(cfg, req2).contains("image_url")
+}

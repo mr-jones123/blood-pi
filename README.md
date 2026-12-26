@@ -100,7 +100,7 @@ A message is tagged by `role`: `system`, `user`, `assistant` (`text`, `tool_call
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| `read` | `path` | UTF-8 text, clipped to 6000 bytes |
+| `read` | `path`, `offset`, `limit` | UTF-8 text (clipped to 6000 bytes) or an image (png/jpeg/gif/webp/bmp ≤5 MB) attached as a data URL |
 | `write` | `path`, `text` | creates or replaces |
 | `edit` | `path`, `old`, `new` | replaces every occurrence; `old` must exist |
 | `bash` | `command`, `timeout_ms` (default 30000) | `bash -c` in `--root`; reports exit code, stdout, stderr; non-zero exit is `ok:false` |

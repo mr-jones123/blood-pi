@@ -16,6 +16,13 @@ pub struct AssistantMessage {
 }
 
 
+/// One image attached to a tool result: its MIME type and a base64 `data:` URL.
+@derive(std.Json, Eq, Show)
+pub struct ImagePart {
+    mime: str
+    data_url: str
+}
+
 /// A chat message in the transcript.
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "role", rename_all: "snake_case")
@@ -23,7 +30,7 @@ pub enum Message {
     System { text: str }
     User { text: str }
     Assistant { message: AssistantMessage }
-    ToolResult { call_id: str, name: str, text: str }
+    ToolResult { call_id: str, name: str, text: str, images: Vec<ImagePart> = [] }
 }
 
 /// One tool the model may call: name, description, and a JSON Schema text for its arguments.

@@ -203,9 +203,28 @@ priv struct WireMessage {
 }
 
 @derive(std.Json)
+priv struct ImageUrl {
+    url: str
+}
+
+@derive(std.Json)
+priv struct WireImagePart {
+    @std.Json(rename: "type")
+    kind: str
+    image_url: ImageUrl
+}
+
+@derive(std.Json)
+priv struct WireImageMessage {
+    role: str
+    content: Vec<WireImagePart>
+}
+
+@derive(std.Json)
 priv struct WireRequest {
     model: str
-    messages: Vec<WireMessage>
+    @std.Json(raw)
+    messages: str
     @std.Json(omit_empty: true)
     tools: Vec<WireTool> = []
     stream: bool = true
@@ -251,8 +270,24 @@ priv fn wire_tool(t: ToolSpec) -> WireTool {
 
 /// The JSON body of a streaming `/chat/completions` request.
 pub fn request_json(config: OpenAiConfig, req: ChatRequest) -> str {
-    let messages: Vec<WireMessage> = []
-    for m in req.messages { messages.push(wire_message(m)) }
+    let parts: Vec<str> = []
+    for m in req.messages {
+        parts.push(std.json.encode(wire_message(m)))
+        let imgs: Vec<ImagePart> = match m {
+            .ToolResult { images, .. } => images.clone(),
+            _ => [],
+        }
+        for img in imgs {
+            parts.push(std.json.encode(WireImageMessage {
+                role: "user",
+                content: [WireImagePart {
+                    kind: "image_url",
+                    image_url: ImageUrl { url: img.data_url.clone() },
+                }],
+            }))
+        }
+    }
+    let messages = "[${std.text.join(parts, ",")}]"
     let tools: Vec<WireTool> = []
     for t in req.tools { tools.push(wire_tool(t)) }
     let wire = WireRequest {

@@ -45,6 +45,7 @@ pub fn run_agent(
                 call_id: c.id.clone(),
                 name: c.name.clone(),
                 text: outcome.text.clone(),
+                images: outcome.images.clone(),
             })
         }
         last_text = msg.text.clone()
