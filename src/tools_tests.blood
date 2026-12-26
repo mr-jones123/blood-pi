@@ -238,14 +238,35 @@ test "a scoped tool host refuses tools outside its allowlist" {
     }
 }
 
-test "read attaches an image as a data URL and still refuses non-UTF-8 binary" {
+priv fn make_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let i: u64 = 0
+    while i < w.to_u64() * h.to_u64() {
+        pixels.push(200)
+        pixels.push(10)
+        pixels.push(10)
+        pixels.push(255)
+        i += 1
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+priv fn data_url_payload(url: str) -> (str, Vec<u8>) fails { std.Malformed } {
+    let head = url.split(",")
+    let meta = head[0].split(";")[0]
+    let mime = meta[5..meta.len()].clone()
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(head[1]), std.enc.Base64.Standard)?
+    (mime, raw)
+}
+
+test "read attaches a small PNG as an image part with a data URL" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, Grep.Bgrep, Tools.Local } {
         std.sys.Fs.make_dir_all("work")?
-        let png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]
-        std.sys.Fs.write("work/pic.png", png)?
+        let png = make_png(2, 2)?
+        std.sys.Fs.write("work/pic.png", png.clone())?
         let r = t_call("read", r#"{"path":"pic.png"}"#, "work")?
         assert r.ok
-        assert r.text == "image image/png, 11 bytes"
+        assert r.text == "image image/png, ${png.len()} bytes"
         assert r.images.len() == 1
         assert r.images[0].mime == "image/png"
         assert r.images[0].data_url.starts_with("data:image/png;base64,")
@@ -255,6 +276,25 @@ test "read attaches an image as a data URL and still refuses non-UTF-8 binary" {
         assert !bad.ok
         assert bad.text == "junk.bin is not UTF-8 text"
         assert bad.images.len() == 0
+    }
+}
+
+test "an oversized image is resized to the model limits before attaching" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, Grep.Bgrep, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let png = make_png(2400, 60)?
+        std.sys.Fs.write("work/wide.png", png)?
+        let r = t_call("read", r#"{"path":"wide.png"}"#, "work")?
+        assert r.ok
+        assert r.images.len() == 1
+        let (mime, raw) = data_url_payload(r.images[0].data_url)?
+        assert mime == r.images[0].mime
+        if image.probe(raw, image.Caps {}) is .Some(hdr) {
+            assert hdr.w <= 2000 && hdr.h <= 2000
+            assert hdr.w.to_u64() * hdr.h.to_u64() == 2000u64 * 50u64
+        } else {
+            assert false
+        }
     }
 }
 

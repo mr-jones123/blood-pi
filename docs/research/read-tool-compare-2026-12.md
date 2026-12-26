@@ -25,16 +25,20 @@ offset 9 → `offset 9 is past the end ...`).
 
 ## Images (added after the first comparison)
 
-`tool_read` sniffs magic bytes (PNG, JPEG, GIF, WebP, BMP), base64-encodes the file with
-`std.enc.base64_str` into a `data:` URL, and returns it as an `ImagePart` on `ToolOutcome`
-(the text says `image image/png, N bytes`). The agent loop carries it on
+`tool_read` sniffs magic bytes (PNG, JPEG, GIF, WebP, BMP), then runs the bytes through
+`image.normalize(bytes, image.Limits {})` from `pkg/image`: images that fit (≤ 2000×2000 and
+≤ 5 MiB base64, with small PNGs left alone) come back `Unchanged`; larger ones are resized
+(3/4 steps, at most 32 attempts) and re-encoded as JPEG/PNG within budget. `DecodeError`,
+`Unsupported` and `SizeError` become readable tool errors. The bytes are base64-encoded with
+`std.enc.base64_str` into a `data:` URL and returned as an `ImagePart` on `ToolOutcome` (text
+says `image <mime>, N bytes` after normalization). The agent loop carries it on
 `Message.ToolResult.images`; `request_json` keeps the tool message text and appends a
 following `role: user` message whose content is `[{"type":"image_url","image_url":{"url":"data:..."}}]`.
-Images over 5 MB are refused; the default (no images) request JSON is unchanged.
+The default (no images) request JSON is unchanged.
 
 ## Still different
 
-- pi resizes images to model input limits before attaching; bpi attaches the bytes as-is
-  (`pkg/image` could resize later).
+- pi resizes through its own JS pipeline with per-model limits; bpi uses `image.Limits`
+  defaults (2000×2000, 5 MiB base64) and does not know the target model's own limits.
 - pi's 2000-line/50 KiB cap versus bpi's 6000-byte `MAX_OUT` clip (bpi's tool output budget is
   smaller; the clip applies after paging).

@@ -196,8 +196,6 @@ priv fn list_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } 
     }
 }
 
-/// Largest image file `read` will attach to a tool result.
-pub const MAX_IMAGE_BYTES: u64 = 5_000_000
 
 /// The MIME type of an image from its magic bytes (PNG, JPEG, GIF, WebP, BMP).
 pub fn image_mime_of(data: [u8]) -> Option<str> {
@@ -214,14 +212,25 @@ priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(full)? } catch {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
     }
-    if image_mime_of(bytes) is .Some(mime) {
-        if bytes.len() > MAX_IMAGE_BYTES { return fail_text("${a.path} is ${bytes.len()} bytes; images over ${MAX_IMAGE_BYTES} bytes are not attached") }
-        let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
-        let data_url = "data:${mime};base64,${b64}"
+    if image_mime_of(bytes) is .Some(sniffed) {
+        let attached: Vec<u8> = bytes.clone()
+        let out_mime = sniffed.clone()
+        match image.normalize(bytes, image.Limits {}) {
+            .Unchanged => (),
+            .Content { bytes: nb, mime } => {
+                attached = nb
+                out_mime = mime
+            },
+            .SizeError { w, h, input_base64_bytes } => return fail_text("${a.path} is ${w}x${h}; its base64 is ${input_base64_bytes} bytes, over the image limit"),
+            .DecodeError => return fail_text("could not decode image ${a.path}"),
+            .Unsupported => return fail_text("image format of ${a.path} is not supported"),
+        }
+        let b64 = std.enc.base64_str(attached, std.enc.Base64.Standard)
+        let data_url = "data:${out_mime};base64,${b64}"
         return ToolOutcome {
-            text: "image ${mime}, ${bytes.len()} bytes",
+            text: "image ${out_mime}, ${attached.len()} bytes",
             ok: true,
-            images: [ImagePart { mime, data_url }],
+            images: [ImagePart { mime: out_mime, data_url }],
         }
     }
     let text = try { std.text.from_utf8(bytes)? } catch {
