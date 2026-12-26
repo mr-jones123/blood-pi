@@ -1,0 +1,285 @@
+namespace blood_pi
+
+/// One OAuth sign-in provider. Values copied from oh-my-pi's catalog auth rules
+/// (`anthropic.kdl`, `openai-codex.kdl`).
+@derive(Eq, Show)
+pub struct OAuthProvider {
+    id: str
+    client_id: str
+    authorize_url: str
+    token_url: str
+    scopes: Vec<str>
+    extra_query: str
+    redirect_uri: str
+    json_body: bool
+}
+
+pub fn oauth_provider(id: str) -> Option<OAuthProvider> {
+    if id == "anthropic" || id == "claude" {
+        return .Some(OAuthProvider {
+            id: "anthropic",
+            client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            authorize_url: "https://claude.ai/oauth/authorize",
+            token_url: "https://api.anthropic.com/v1/oauth/token",
+            scopes: ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"],
+            extra_query: "code=true",
+            redirect_uri: "http://localhost:54545/callback",
+            json_body: true,
+        })
+    }
+    if id == "openai-codex" || id == "codex" {
+        return .Some(OAuthProvider {
+            id: "openai-codex",
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+            authorize_url: "https://auth.openai.com/oauth/authorize",
+            token_url: "https://auth.openai.com/oauth/token",
+            scopes: ["openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"],
+            extra_query: "id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bpi",
+            redirect_uri: "http://localhost:1455/auth/callback",
+            json_body: false,
+        })
+    }
+    .None
+}
+
+/// RFC 3986 percent-encoding of an unreserved-only string.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if keep {
+            out.push(std.text.from_scalar(c.to_u32()))
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(std.enc.hex_digit_upper((c / 16).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(std.enc.hex_digit_upper((c % 16).to_u64()).to_u32()))
+        }
+        i += 1
+    }
+    out
+}
+
+/// PKCE S256 challenge: base64url(SHA-256(verifier)) without padding.
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+pub fn authorize_url(p: OAuthProvider, state: str, challenge: str) -> str {
+    let scope = std.text.join(p.scopes, " ")
+    "${p.authorize_url}?response_type=code&client_id=${url_encode(p.client_id)}&redirect_uri=${url_encode(p.redirect_uri)}&scope=${url_encode(scope)}&state=${url_encode(state)}&code_challenge=${url_encode(challenge)}&code_challenge_method=S256&${p.extra_query}"
+}
+
+/// The `code` from a pasted redirect URL, or the trimmed input when a bare code was pasted.
+pub fn extract_code(input: str) -> Option<str> {
+    let s = input.trim()
+    if s.len() == 0 { return .None }
+    let start = try { s.find("code=")? } catch {
+        std.NotFound { .. } => return .Some(s.clone()),
+    }
+    let rest = s[start + 5..s.len()]
+    let end = try { rest.find("&")? } catch { std.NotFound { .. } => rest.len() }
+    if end == 0 { return .None }
+    .Some(rest[0..end].clone())
+}
+
+@derive(std.Json)
+priv struct AnthropicTokenBody {
+    grant_type: str
+    code: str
+    client_id: str
+    code_verifier: str
+    redirect_uri: str
+    state: str
+}
+
+pub fn token_body(p: OAuthProvider, code: str, verifier: str, state: str) -> str {
+    if p.json_body {
+        return std.json.encode(AnthropicTokenBody {
+            grant_type: "authorization_code",
+            code: code.clone(),
+            client_id: p.client_id.clone(),
+            code_verifier: verifier.clone(),
+            redirect_uri: p.redirect_uri.clone(),
+            state: state.clone(),
+        })
+    }
+    "grant_type=authorization_code&code=${url_encode(code)}&client_id=${url_encode(p.client_id)}&code_verifier=${url_encode(verifier)}&redirect_uri=${url_encode(p.redirect_uri)}"
+}
+
+/// Credentials saved for one provider, in the pi `auth.json` spirit.
+@derive(std.Json, Eq, Show)
+pub struct OAuthTokens {
+    provider: str
+    access: str
+    refresh: str
+    expires_in: u64
+    account_id: str = ""
+    email: str = ""
+}
+
+priv fn parse_tokens_inner(p: OAuthProvider, body: str) -> Option<OAuthTokens> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let access = c.field("access_token")?.as_str()?
+    let refresh: str = match c.get_field("refresh_token")? {
+        .Some(v) => v.as_str()?,
+        .None => "",
+    }
+    let expires_in: u64 = match c.get_field("expires_in")? {
+        .Some(v) => v.as_u64()?,
+        .None => 0,
+    }
+    let account_id: str = ""
+    let email: str = ""
+    if c.get_field("account")? is .Some(acc) {
+        if acc.get_field("uuid")? is .Some(v) { account_id = v.as_str()? }
+        if acc.get_field("email_address")? is .Some(v) { email = v.as_str()? }
+    }
+    if c.get_field("id_token")? is .Some(tok) {
+        if jwt_payload(tok.as_str()?) is .Some(payload) {
+            let jc = std.json.Cursor.new(std.bytes.of_str(payload))
+            if jc.get_field("https://api.openai.com/auth")? is .Some(a) {
+                if a.get_field("chatgpt_account_id")? is .Some(v) { account_id = v.as_str()? }
+            }
+            if jc.get_field("https://api.openai.com/profile")? is .Some(pr) {
+                if pr.get_field("email")? is .Some(v) { email = v.as_str()? }
+            }
+        }
+    }
+    .Some(OAuthTokens { provider: p.id.clone(), access, refresh, expires_in, account_id, email })
+}
+
+/// Reads a token endpoint response body: common OAuth fields plus Anthropic `account` or
+/// Codex JWT claims (`chatgpt_account_id`, profile email).
+pub fn parse_tokens(p: OAuthProvider, body: str) -> Option<OAuthTokens> {
+    try { parse_tokens_inner(p, body)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// The JSON claims segment of a JWT as text, or None when it is not a JWT.
+pub fn jwt_payload(token: str) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), std.enc.Base64.UrlNoPad) ?? return .None
+    let text = std.text.from_utf8(raw) ?? return .None
+    .Some(text)
+}
+
+/// Where per-provider credentials live: `$HOME/.config/bpi/auth/<provider>.json`.
+pub fn auth_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".config/bpi/auth")
+}
+
+pub fn save_tokens(tokens: OAuthTokens) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = auth_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
+    let path = std.path.join(dir, "${tokens.provider}.json")
+    let body = std.json.encode(tokens)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(body))? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn load_tokens(provider: str) -> Option<OAuthTokens> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.path.join(auth_dir(), "${provider}.json")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let out: Option<OAuthTokens> = try { .Some(std.json.decode<OAuthTokens>(text)?) } catch { std.json.Bad { .. } => .None }
+    out
+}
+
+/// `bpi login`: browser authorization with PKCE; paste the redirected URL (or a bare code) when prompted.
+pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, http.Client } {
+    let p = match oauth_provider(provider_id) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bpi: unknown login provider `${provider_id}`; use anthropic or openai-codex")
+            return 2
+        },
+    }
+    let rnd = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("bpi: no random bytes")
+            return 1
+        },
+    }
+    let state_rnd = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("bpi: no random bytes")
+            return 1
+        },
+    }
+    let verifier = std.enc.base64_str(rnd, std.enc.Base64.UrlNoPad)
+    let state = std.enc.base64_str(state_rnd, std.enc.Base64.UrlNoPad)
+    let challenge = pkce_challenge(verifier)
+    let url = authorize_url(p, state, challenge)
+    std.sys.Stdio.write_out("Open this URL in your browser:\n${url}\n\n") ?? ()
+    let cmd = std.sys.command("open")
+    std.sys.arg(mut cmd, url)
+    let _ = try { std.sys.Process.run(cmd)?; std.sys.Output { status: .Unknown, stdout: "", stderr: "" } } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output } => output,
+    }
+    std.sys.Stdio.write_out("Paste the redirected URL or the code: ") ?? ()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        if std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n') < buf.len() { break }
+    }
+    let input = buf.to_str() ?? ""
+    let code = match extract_code(input) {
+        .Some(c) => c,
+        .None => {
+            std.sys.Stdio.eprintln("bpi: no authorization code in the input")
+            return 1
+        },
+    }
+    let body = token_body(p, code, verifier, state)
+    let ctype = if p.json_body { "application/json" } else { "application/x-www-form-urlencoded" }
+    let req = try { http.ClientRequest.with_header(http.ClientRequest.post(p.token_url), "content-type", ctype)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bpi: invalid content-type header")
+            return 1
+        },
+    }
+    let req = http.ClientRequest.with_text_body(req, body)
+    let resp = try { http.Client.execute(req)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bpi: token request failed: ${http.ClientError.describe(e)}")
+            return 1
+        },
+    }
+    let status = resp.status
+    let text = try { http.ClientResponse.text(resp)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bpi: could not read token response: ${http.ClientError.describe(e)}")
+            return 1
+        },
+    }
+    if status < 200 || status > 299 {
+        std.sys.Stdio.eprintln("bpi: token endpoint answered ${status}")
+        return 1
+    }
+    match parse_tokens(p, text) {
+        .Some(tokens) => {
+            if save_tokens(tokens) {
+                let who = if tokens.email.len() > 0 { " as ${tokens.email}" } else { "" }
+                std.sys.Stdio.write_out("Logged in to ${tokens.provider}${who}. Saved ${std.path.join(auth_dir(), "${tokens.provider}.json")}\n") ?? ()
+                return 0
+            }
+            std.sys.Stdio.eprintln("bpi: could not save credentials")
+            1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("bpi: token response did not contain access_token")
+            1
+        },
+    }
+}

@@ -10,6 +10,8 @@ pub enum Command {
     Benchgrep(BenchArgs),
     /// Search a directory through the warm in-process index
     Search(SearchArgs),
+    /// Log in to an OAuth provider (anthropic, openai-codex)
+    Login(LoginArgs),
     /// List the model providers bpi knows
     Providers,
     /// Interactive coding session
@@ -105,6 +107,14 @@ pub struct BenchArgs {
     root: str = ".",
 }
 
+/// Flags for `bpi login`.
+@derive(cli.Command)
+pub struct LoginArgs {
+    /// Provider: anthropic (Claude) or openai-codex (ChatGPT)
+    @cli.Command(help: "Provider: anthropic (Claude) or openai-codex (ChatGPT)")
+    provider: str = "",
+}
+
 /// Flags for `bpi search`.
 @derive(cli.Command)
 pub struct SearchArgs {
@@ -185,6 +195,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         },
         .Benchgrep(b) => provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(b) },
         .Search(s) => provide { std.sys.Host } { search_cmd(s) },
+        .Login(l) => provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live } { oauth_login(l.provider) },
         .Run(args) => {
             if !valid_thinking(args.thinking) {
                 say_err("bpi: --thinking must be auto, low, medium, or high")

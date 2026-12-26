@@ -160,6 +160,17 @@ All 20 hit sets matched `bgrep` exactly, and refresh picks up edits, additions a
 model lists only the allowed tools, and the tool host refuses any other call
 (`tool X is not enabled`); `repl` only runs with `--context repl`.
 
+### OAuth login (`bpi login`)
+
+`bpi login --provider anthropic` (Claude Pro/Max) or `--provider openai-codex` (ChatGPT) runs the
+browser OAuth code flow copied from oh-my-pi's provider rules: PKCE S256 (`std.crypto.sha256` +
+base64url), a PKCE state, the provider's authorize URL, then you paste the redirected URL or the
+bare code. The token request is JSON for Anthropic and form-encoded for Codex; the response is
+parsed (access/refresh/expires, Anthropic `account`, Codex `id_token` JWT claims) and saved as
+`$HOME/.config/bpi/auth/<provider>.json`. Tests cover the RFC 7636 PKCE vector, URL building,
+form/JSON bodies and response parsing. The browser callback server and refresh flow are not wired
+yet (paste fallback only).
+
 ### Model capabilities
 
 `caps_of(provider, model)` in `src/providers.blood` is a small model-capability table (vision,

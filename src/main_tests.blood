@@ -11,6 +11,7 @@ test "the run subcommand parses its flags" {
         },
         .Benchgrep(_) => assert false,
         .Search(_) => assert false,
+        .Login(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -25,6 +26,7 @@ test "the benchgrep subcommand parses its flags" {
         },
         .Run(_) => assert false,
         .Search(_) => assert false,
+        .Login(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -50,6 +52,7 @@ test "a bare invocation is a usage error, and run defaults are what run gets" {
         },
         .Benchgrep(_) => assert false,
         .Search(_) => assert false,
+        .Login(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -99,6 +102,14 @@ test "the search subcommand parses its flags" {
             assert s.reps == 3
             assert s.queries == ""
         },
+        _ => assert false,
+    }
+}
+
+test "the login subcommand parses its provider flag" {
+    let c = cli.parse<Command>(["login", "--provider", "anthropic"])?
+    match c {
+        .Login(l) => assert l.provider == "anthropic",
         _ => assert false,
     }
 }

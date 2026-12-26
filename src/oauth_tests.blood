@@ -1,0 +1,80 @@
+namespace blood_pi
+
+priv fn provider(id: str) -> OAuthProvider {
+    match oauth_provider(id) {
+        .Some(p) => p,
+        .None => OAuthProvider { id: "none", client_id: "", authorize_url: "", token_url: "", scopes: [], extra_query: "", redirect_uri: "", json_body: false },
+    }
+}
+
+test "pkce matches the RFC 7636 S256 vector" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "url_encode escapes everything outside the unreserved set" {
+    assert url_encode("a b&c=d/e:") == "a%20b%26c%3Dd%2Fe%3A"
+    assert url_encode("Az09-_.~") == "Az09-_.~"
+}
+
+test "authorize URLs carry client id, scopes, PKCE, state and provider extras" {
+    let a = provider("anthropic")
+    let u = authorize_url(a, "st", "ch")
+    assert u.starts_with("https://claude.ai/oauth/authorize?response_type=code")
+    assert u.contains("client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e")
+    assert u.contains("redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback")
+    assert u.contains("scope=org%3Acreate_api_key%20user%3Aprofile")
+    assert u.contains("code_challenge=ch&code_challenge_method=S256")
+    assert u.ends_with("&code=true")
+    let c = provider("codex")
+    let v = authorize_url(c, "st", "ch")
+    assert v.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+    assert v.contains("redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback")
+    assert v.contains("id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bpi")
+    assert oauth_provider("nope") is .None
+}
+
+test "extract_code reads a pasted redirect URL or a bare code" {
+    assert extract_code("http://localhost:54545/callback?code=abc123&state=zz") is .Some("abc123")
+    assert extract_code("  abc123  ") is .Some("abc123")
+    assert extract_code("http://x/?state=zz&code=xyz") is .Some("xyz")
+    assert extract_code("") is .None
+    assert extract_code("http://x/?code=&state=zz") is .None
+}
+
+test "token bodies are JSON for anthropic and form-encoded for codex" {
+    let a = provider("anthropic")
+    let ja = token_body(a, "CODE", "VER", "ST")
+    assert ja.contains(r#""grant_type":"authorization_code""#)
+    assert ja.contains(r#""code":"CODE""#)
+    assert ja.contains(r#""code_verifier":"VER""#)
+    assert ja.contains(r#""state":"ST""#)
+    let c = provider("codex")
+    let fc = token_body(c, "CODE", "VER", "ST")
+    assert fc == "grant_type=authorization_code&code=CODE&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code_verifier=VER&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+}
+
+test "token responses parse access, refresh, expiry and identity" {
+    let a = provider("anthropic")
+    let body = r#"{"access_token":"at","refresh_token":"rt","expires_in":3600,"account":{"uuid":"u1","email_address":"me@example.com"}}"#
+    match parse_tokens(a, body) {
+        .Some(t) => {
+            assert t.provider == "anthropic"
+            assert t.access == "at" && t.refresh == "rt" && t.expires_in == 3600
+            assert t.account_id == "u1" && t.email == "me@example.com"
+        },
+        .None => assert false,
+    }
+    let claims = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_1"},"https://api.openai.com/profile":{"email":"x@y.dev"}}"#
+    let payload = std.enc.base64_str(std.bytes.of_str(claims), std.enc.Base64.UrlNoPad)
+    let body2 = "{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"expires_in\":60,\"id_token\":\"h.${payload}.s\"}"
+    let c = provider("codex")
+    match parse_tokens(c, body2) {
+        .Some(t) => {
+            assert t.access == "at2" && t.refresh == "rt2" && t.expires_in == 60
+            assert t.account_id == "acct_1" && t.email == "x@y.dev"
+        },
+        .None => assert false,
+    }
+    assert parse_tokens(a, r#"{"error":"bad"}"#) is .None
+    assert parse_tokens(a, "not json") is .None
+}
