@@ -1,0 +1,144 @@
+namespace blood_pi
+
+priv fn test_git(dir: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    let _ = try { std.sys.Process.run(cmd)?; true } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn init_test_repo(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(std.path.join(root, "README.md"), "# audit target\n")?
+    test_git(root, ["init", "-q", "-b", "main"])
+    test_git(root, ["add", "README.md"])
+    test_git(root, ["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-qm", "init"])
+}
+
+priv fn test_config(exe: str) -> AuditConfig {
+    AuditConfig {
+        exe: exe.clone(),
+        provider: "",
+        base_url: "",
+        model: "",
+        api_key: "",
+        max_turns: 2,
+        timeout_s: 30,
+        keep: false,
+    }
+}
+
+test "scan projects finds main git directories and skips worktrees and hidden folders" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi-scan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let parent = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(parent.clone(), "beta/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(parent.clone(), "alpha/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(parent.clone(), "notgit"))?
+        std.sys.Fs.make_dir_all(std.path.join(parent.clone(), ".hidden/.git"))?
+        let linked = std.path.join(parent.clone(), "worktree")
+        std.sys.Fs.make_dir_all(linked.clone())?
+        std.sys.write_text(std.path.join(linked, ".git"), "gitdir: /tmp/x\n")?
+        let found = scan_projects(parent.clone())
+        assert found.len() == 2
+        assert found[0] == std.path.join(parent.clone(), "alpha")
+        assert found[1] == std.path.join(parent.clone(), "beta")
+    }
+}
+
+test "audit preparation creates an isolated worktree and cleanup removes it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi-prep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = std.path.join(t.path(), "repo")
+        init_test_repo(repo.clone())?
+        let task = prepare_audit_task(.Review, repo.clone(), test_config("/bin/true".clone()), 7)
+        assert task.prepare_error == ""
+        assert task.repo == repo
+        assert task.worktree.len() > 0
+        assert task.root == task.worktree
+        assert task.root != repo
+        assert std.sys.Fs.exists(std.path.join(task.root.clone(), "README.md"))?
+        let has_extra = false
+        for entry in task.env {
+            if entry.starts_with("BPI_SANDBOX_EXTRA_ROOTS=") { has_extra = true }
+        }
+        if sandbox_available() { assert has_extra }
+        let cleanup = cleanup_of(task)
+        cleanup_audit(cleanup, false)
+        assert !std.sys.Fs.exists(task.worktree.clone())?
+        assert std.sys.Fs.exists(std.path.join(repo.clone(), "README.md"))?
+    }
+}
+
+test "non-git audit target gets a read-only profile without workspace writes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi-nogit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let task = prepare_audit_task(.Security, t.path(), test_config("/bin/true".clone()), 8)
+        assert task.root == task.original
+        assert task.repo == ""
+        assert task.prepare_error == ""
+        let read_only = false
+        for entry in task.env {
+            if entry == "BPI_SANDBOX_READ_ONLY=1" { read_only = true }
+        }
+        assert read_only
+        let cleanup = cleanup_of(task)
+        cleanup_audit(cleanup, false)
+    }
+}
+
+test "audit subagent runs the fake child with its task environment and parses its report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bpi-audit-run")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = std.path.join(t.path(), "repo")
+        init_test_repo(repo.clone())?
+        let script = std.path.join(t.path(), "fake-subagent.sh")
+        let body = "#!/bin/sh\nprintf '{\"type\":\"done\",\"turns\":1,\"text\":\"inside=%s extra=%s\",\"stop\":\"done\"}\\n' \"$$BPI_SANDBOX_READ_ONLY\" \"$$BPI_SANDBOX_EXTRA_ROOTS\"\n"
+        std.sys.write_text(script.clone(), body)?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script.clone())
+        let _ = try { std.sys.Process.run(chmod)?; true } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+        let task = prepare_audit_task(.Test, repo.clone(), test_config(script), 9)
+        assert task.prepare_error == ""
+        let result = run_subagent_task(task)
+        assert result.ok
+        assert result.text.contains("extra=") && result.text.contains(".git")
+        let cleanup = cleanup_of(task)
+        cleanup_audit(cleanup, false)
+        assert !std.sys.Fs.exists(task.worktree.clone())?
+    }
+}
+
+test "parallel audit tasks keep target order and report each label" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bpi-audit-par")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let script = std.path.join(t.path(), "fake.sh")
+        std.sys.write_text(script.clone(), "#!/bin/sh\nprintf '{\\\"type\\\":\\\"done\\\",\\\"turns\\\":1,\\\"text\\\":\\\"report for %s\\\",\\\"stop\\\":\\\"done\\\"}\\n' \\\"$$3\\\"\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script.clone())
+        let _ = try { std.sys.Process.run(chmod)?; true } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+        let cfg = test_config(script)
+        let a = std.path.join(t.path(), "a")
+        let b = std.path.join(t.path(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+        let tasks: Vec<AuditTask> = [
+            prepare_audit_task(.Review, a.clone(), cfg.clone(), 10),
+            prepare_audit_task(.Review, b.clone(), cfg.clone(), 11),
+        ]
+        let results = run_audit_tasks(tasks)
+        assert results.len() == 2
+        assert results[0].label == "a"
+        assert results[1].label == "b"
+    }
+}

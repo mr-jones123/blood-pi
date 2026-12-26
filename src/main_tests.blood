@@ -13,6 +13,9 @@ test "the run subcommand parses its flags" {
         .Search(_) => assert false,
         .Login(_) => assert false,
         .Setup => assert false,
+        .Review(_) => assert false,
+        .SecurityAudit(_) => assert false,
+        .TestAudit(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -29,6 +32,9 @@ test "the benchgrep subcommand parses its flags" {
         .Search(_) => assert false,
         .Login(_) => assert false,
         .Setup => assert false,
+        .Review(_) => assert false,
+        .SecurityAudit(_) => assert false,
+        .TestAudit(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -48,6 +54,9 @@ test "a bare invocation runs the TUI, and run defaults are what run gets" {
         .Search(_) => assert false,
         .Login(_) => assert false,
         .Setup => assert false,
+        .Review(_) => assert false,
+        .SecurityAudit(_) => assert false,
+        .TestAudit(_) => assert false,
         .Providers => assert false,
     }
     let c = cli.parse<Command>(["run"])?
@@ -64,6 +73,9 @@ test "a bare invocation runs the TUI, and run defaults are what run gets" {
         .Search(_) => assert false,
         .Login(_) => assert false,
         .Setup => assert false,
+        .Review(_) => assert false,
+        .SecurityAudit(_) => assert false,
+        .TestAudit(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -128,6 +140,24 @@ test "the login subcommand parses its provider flag" {
     let c = cli.parse<Command>(["login", "--provider", "anthropic"])?
     match c {
         .Login(l) => assert l.provider == "anthropic",
+        _ => assert false,
+    }
+}
+
+test "audit commands parse project and provider flags" {
+    let c = cli.parse<Command>(["security-audit", "--projects", "/tmp/p", "--out", "report.md", "--max-turns", "3"])?
+    match c {
+        .SecurityAudit(a) => {
+            assert a.projects == "/tmp/p"
+            assert a.out == "report.md"
+            assert a.max_turns == 3
+            assert a.keep == false
+        },
+        _ => assert false,
+    }
+    let t = cli.parse<Command>(["test-audit", "--root", "/tmp/x", "--keep"])?
+    match t {
+        .TestAudit(a) => assert a.root == "/tmp/x" && a.keep,
         _ => assert false,
     }
 }

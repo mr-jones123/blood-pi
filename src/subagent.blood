@@ -1,0 +1,332 @@
+namespace blood_pi
+
+/// The three built-in audit workflows run by sandboxed subagents.
+@derive(Eq, Show, Copy)
+pub enum AuditKind {
+    Review
+    Security
+    Test
+}
+
+pub fn audit_kind_name(kind: AuditKind) -> str {
+    match kind {
+        .Review => "review",
+        .Security => "security-audit",
+        .Test => "test-audit",
+    }
+}
+
+/// Shared provider/model settings for audit subagents.
+@derive(Eq, Show)
+pub struct AuditConfig {
+    exe: str
+    provider: str
+    base_url: str
+    model: str
+    api_key: str
+    max_turns: u64
+    timeout_s: u64
+    keep: bool
+}
+
+/// One audit subagent: a disposable worktree (when the target is a git repository) and its sandbox profile.
+pub struct AuditTask {
+    label: str
+    original: str
+    root: str
+    repo: str
+    worktree: str
+    base: str
+    env: Vec<str>
+    exe: str
+    provider: str
+    base_url: str
+    model: str
+    api_key: str
+    prompt: str
+    max_turns: u64
+    timeout_ns: u64
+    prepare_error: str
+}
+
+/// What a scheduled cleanup of a subagent task must remove.
+pub struct AuditCleanup {
+    repo: str
+    worktree: str
+    base: str
+    keep: bool
+}
+
+pub struct AuditResult {
+    label: str
+    ok: bool
+    text: str
+}
+
+struct ParsedAudit {
+    done: bool
+    text: str
+    error: str
+}
+
+priv fn abs_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn git_output(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, repo)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    let text = out.stdout.trim()
+    if text.len() == 0 { return .None }
+    .Some(text.clone())
+}
+
+priv fn git_ok(repo: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, repo)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    try { std.sys.Process.run(cmd)?; true } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The main git project directories directly under `parent` (those with a `.git` directory), sorted by path.
+pub fn scan_projects(parent: str) -> Vec<str> needs { std.sys.Fs } {
+    let base = abs_path(parent)
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.kind != .Dir || e.name.starts_with(".") { continue }
+        let project = std.path.join(base.clone(), e.name)
+        let dot = std.path.join(project.clone(), ".git")
+        let main_repo = try { std.sys.Fs.stat(dot)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if main_repo { out.push(project) }
+    }
+    out.sort()
+    out
+}
+
+/// The prompt sent to one audit subagent. The child runs in a disposable sandboxed checkout.
+pub fn audit_prompt(kind: AuditKind, project: str) -> str {
+    let common = "You are an audit subagent running in an isolated, kernel-sandboxed checkout of ${project}. The checkout is disposable: reads are allowed, writes are restricted to the workspace and temp directories, and network access is disabled. Use the `read`, `grep`, `find` and `bash` tools to inspect the code and run local checks. Do not claim anything you have not verified; cite concrete file:line evidence and include the commands you ran when relevant.\n\n"
+    let out = common
+    match kind {
+        .Review => {
+            out.push("Task: code review. Inspect uncommitted changes and recent history with git status/diff/log when available; read the surrounding code and tests. Report correctness bugs, regressions, risky edge cases and missing tests. If there are no changes, review the primary source files and surface the highest-impact defects. Finish with a prioritized findings list: severity, file:line, why it is wrong, and a concrete fix. If no issues are found, say what you checked.\n")
+        },
+        .Security => {
+            out.push("Task: security audit. Inspect source, configuration, scripts, CI and dependency manifests for secrets in the tree, command/SQL/path injection, unsafe temp-file or permission handling, authentication and token handling, insecure defaults, and dangerous subprocess/network behaviors. Run local read-only checks where useful. Finish with confirmed findings ranked by severity, each with file:line, the attack or failure scenario, evidence and a fix; list what you checked and what remained out of reach.\n")
+        },
+        .Test => {
+            out.push("Task: test audit. Inspect the test suite and test configuration, run the most relevant bounded test commands you can, and look for failing or flaky tests, missing coverage on important paths, weak assertions, leaked state, and slow or order-dependent tests. Finish with prioritized findings: severity, file:line, evidence (including command and output), and a concrete fix; also list the tests you ran.\n")
+        },
+    }
+    out
+}
+
+/// Creates a disposable checkout for an audit subagent and its Seatbelt profile.
+pub fn prepare_audit_task(kind: AuditKind, target: str, cfg: AuditConfig, seq: u64) -> AuditTask
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let original = abs_path(target)
+    let label = try { std.path.file_name(original.clone())? } catch { std.NotFound { .. } => original.clone() }
+    let prompt = audit_prompt(kind, label.clone())
+    let is_dir = try { std.sys.Fs.stat(original.clone())?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir {
+        return AuditTask {
+            label,
+            original: original.clone(),
+            root: original.clone(),
+            repo: "",
+            worktree: "",
+            base: "",
+            env: [],
+            exe: cfg.exe.clone(),
+            provider: cfg.provider.clone(),
+            base_url: cfg.base_url.clone(),
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            prompt,
+            max_turns: cfg.max_turns,
+            timeout_ns: cfg.timeout_s * 1_000_000_000,
+            prepare_error: "not a directory: ${original}",
+        }
+    }
+    let repo_raw = git_output(original.clone(), ["rev-parse", "--show-toplevel"]) ?? ""
+    let repo = if repo_raw.len() > 0 { abs_path(repo_raw) } else { "" }
+    if repo.len() > 0 {
+        let base = "/private/tmp/bpi-subagent-${std.sys.Process.pid()}-${seq}"
+        let made = try { std.sys.Fs.make_dir_all(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if made {
+            let worktree = std.path.join(base.clone(), "work")
+            let added = git_ok(repo.clone(), ["worktree", "add", "--detach", worktree.clone(), "HEAD"])
+            if added {
+                let gitdir = std.path.join(repo.clone(), ".git")
+                let git_exists = try { std.sys.Fs.exists(gitdir.clone())? } catch { std.sys.IoError { .. } => false }
+                let extra: Vec<str> = if git_exists { [gitdir] } else { [] }
+                let env = sandbox_env(extra, false)
+                return AuditTask {
+                    label,
+                    original: original.clone(),
+                    root: worktree.clone(),
+                    repo,
+                    worktree,
+                    base,
+                    env,
+                    exe: cfg.exe.clone(),
+                    provider: cfg.provider.clone(),
+                    base_url: cfg.base_url.clone(),
+                    model: cfg.model.clone(),
+                    api_key: cfg.api_key.clone(),
+                    prompt,
+                    max_turns: cfg.max_turns,
+                    timeout_ns: cfg.timeout_s * 1_000_000_000,
+                    prepare_error: "",
+                }
+            }
+            let _ = try { std.sys.Fs.remove_tree(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let env = sandbox_env([], true)
+    AuditTask {
+        label,
+        original: original.clone(),
+        root: original.clone(),
+        repo: "",
+        worktree: "",
+        base: "",
+        env,
+        exe: cfg.exe.clone(),
+        provider: cfg.provider.clone(),
+        base_url: cfg.base_url.clone(),
+        model: cfg.model.clone(),
+        api_key: cfg.api_key.clone(),
+        prompt,
+        max_turns: cfg.max_turns,
+        timeout_ns: cfg.timeout_s * 1_000_000_000,
+        prepare_error: "",
+    }
+}
+
+/// A cleanup record for `task`; the original target is never modified.
+pub fn cleanup_of(task: AuditTask) -> AuditCleanup {
+    AuditCleanup {
+        repo: task.repo.clone(),
+        worktree: task.worktree.clone(),
+        base: task.base.clone(),
+        keep: false,
+    }
+}
+
+/// Removes a task's disposable worktree and scratch directory. `--keep` leaves them for inspection.
+pub fn cleanup_audit(cleanup: AuditCleanup, keep: bool) needs { std.sys.Fs, std.sys.Process } {
+    if keep || cleanup.worktree.len() == 0 { return }
+    if cleanup.repo.len() > 0 && cleanup.worktree.len() > 0 {
+        let _ = git_ok(cleanup.repo.clone(), ["worktree", "remove", "--force", cleanup.worktree.clone()])
+        let _ = git_ok(cleanup.repo.clone(), ["worktree", "prune"])
+    }
+    if cleanup.worktree.len() > 0 {
+        let _ = try { std.sys.Fs.remove_tree(cleanup.worktree.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if cleanup.base.len() > 0 {
+        let _ = try { std.sys.Fs.remove_tree(cleanup.base.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn parse_audit_events(stdout: str) -> ParsedAudit {
+    let text = ""
+    let final_text = ""
+    let error = ""
+    let done = false
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || !trimmed.starts_with("{") { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let kind: Option<str> = try { .Some(c.field("type")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        match kind {
+            .Some(k) => {
+                if k == "text" {
+                    let delta = try { c.field("delta")?.as_str()? } catch { std.json.Bad { .. } => "" }
+                    text.push(delta)
+                } else if k == "done" {
+                    done = true
+                    final_text = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => text.clone() }
+                } else if k == "error" {
+                    error = try { c.field("message")?.as_str()? } catch { std.json.Bad { .. } => "subagent failed" }
+                }
+            },
+            .None => (),
+        }
+    }
+    let body = if final_text.len() > 0 { final_text } else { text }
+    ParsedAudit { done, text: body, error }
+}
+
+/// Runs one audit subagent in its sandbox: the child `bpi run` process is wrapped in the task's Seatbelt profile.
+pub fn run_subagent_task(task: AuditTask) -> AuditResult needs { std.sys.Process } {
+    if task.prepare_error.len() > 0 {
+        return AuditResult { label: task.label.clone(), ok: false, text: "error: ${task.prepare_error}" }
+    }
+    let args: Vec<str> = ["run"]
+    if task.provider.len() > 0 {
+        args.push("--provider")
+        args.push(task.provider.clone())
+    }
+    if task.base_url.len() > 0 {
+        args.push("--base-url")
+        args.push(task.base_url.clone())
+    }
+    if task.model.len() > 0 {
+        args.push("--model")
+        args.push(task.model.clone())
+    }
+    if task.api_key.len() > 0 {
+        args.push("--api-key")
+        args.push(task.api_key.clone())
+    }
+    args.push("--root")
+    args.push(task.root.clone())
+    args.push("--tools")
+    args.push("read,grep,find,bash")
+    args.push("--context")
+    args.push("full")
+    args.push("--max-turns")
+    args.push("${task.max_turns}")
+    args.push("-p")
+    args.push(task.prompt.clone())
+    let base_cmd = std.sys.command(task.exe.clone())
+    for a in args { std.sys.arg(mut base_cmd, a) }
+    let cmd = command_with_env(base_cmd, task.env.clone())
+    std.sys.in_dir(mut cmd, task.root.clone())
+    std.sys.timeout(mut cmd, task.timeout_ns)
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { .. } => {
+            return AuditResult { label: task.label.clone(), ok: false, text: "could not start subagent ${task.exe}" }
+        },
+    }
+    let status_ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    let parsed = parse_audit_events(out.stdout.clone())
+    if parsed.error.len() > 0 {
+        return AuditResult { label: task.label.clone(), ok: false, text: "error: ${parsed.error}" }
+    }
+    let body = if parsed.text.len() > 0 { parsed.text } else { out.stderr.trim().clone() }
+    let ok = status_ok && (parsed.done || body.len() > 0)
+    let text = if body.len() > 0 { body } else { "subagent produced no report" }
+    AuditResult { label: task.label.clone(), ok, text }
+}
+
+/// Runs audits over targets in parallel and returns their results in target order.
+pub fn run_audit_tasks(tasks: Vec<AuditTask>) -> Vec<AuditResult> needs { std.tasks.Tasks, std.sys.Process } {
+    std.tasks.par_map(tasks, { task => run_subagent_task(task) })
+}

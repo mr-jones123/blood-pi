@@ -14,6 +14,12 @@ pub enum Command {
     Login(LoginArgs),
     /// Pick the default provider and model (saved to ~/.config/bpi/config.json)
     Setup,
+    /// Review a project with a sandboxed subagent (or every project under --projects)
+    Review(AuditArgs),
+    /// Run a security audit with sandboxed subagents
+    SecurityAudit(AuditArgs),
+    /// Run a test audit with sandboxed subagents
+    TestAudit(AuditArgs),
     /// List the model providers bpi knows
     Providers,
     /// Interactive coding session
@@ -107,6 +113,41 @@ pub struct BenchArgs {
     /// Directory to search
     @cli.Command(help: "Directory to search")
     root: str = ".",
+}
+
+/// Flags for `bpi review`, `bpi security-audit` and `bpi test-audit`.
+@derive(cli.Command)
+pub struct AuditArgs {
+    /// Project directory to audit (default .)
+    @cli.Command(help: "Project directory to audit (default .)")
+    root: str = ".",
+    /// Audit every git project directly under this parent folder
+    @cli.Command(help: "Audit every git project directly under this parent folder")
+    projects: str = "",
+    /// Provider name (`bpi providers` lists them)
+    @cli.Command(help: "Provider name (ollama, deepseek, anthropic, openai-codex)")
+    provider: str = "",
+    /// Overrides the provider's base URL
+    @cli.Command(help: "Overrides the provider's base URL")
+    base_url: str = "",
+    /// Overrides the provider's default model
+    @cli.Command(help: "Overrides the provider's default model")
+    model: str = "",
+    /// Overrides the provider's API key
+    @cli.Command(help: "Overrides the provider's API key")
+    api_key: str = "",
+    /// Maximum model turns per subagent
+    @cli.Command(help: "Maximum model turns per subagent")
+    max_turns: u64 = 6,
+    /// Timeout in seconds per subagent
+    @cli.Command(help: "Timeout in seconds per subagent")
+    timeout_s: u64 = 600,
+    /// Write the combined report to this file
+    @cli.Command(help: "Write the combined report to this file")
+    out: str = "",
+    /// Keep subagent worktrees for inspection
+    @cli.Command(help: "Keep subagent worktrees for inspection")
+    keep: bool = false,
 }
 
 /// Flags for `bpi login`.
@@ -209,6 +250,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         .Search(s) => provide { std.sys.Host } { search_cmd(s) },
         .Login(l) => provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, std.os.Libc } { oauth_login(l.provider) },
         .Setup => provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, std.os.Libc } { setup_cmd() },
+        .Review(a) => provide { std.sys.Host, std.tasks.PoolTasks } { audit_cmd(.Review, a) },
+        .SecurityAudit(a) => provide { std.sys.Host, std.tasks.PoolTasks } { audit_cmd(.Security, a) },
+        .TestAudit(a) => provide { std.sys.Host, std.tasks.PoolTasks } { audit_cmd(.Test, a) },
         .Run(args) => {
             if !valid_thinking(args.thinking) {
                 say_err("bpi: --thinking must be auto, low, medium, or high")
@@ -543,4 +587,74 @@ priv fn setup_cmd() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sy
         say_err("bpi: could not write ${config_path()}")
         1
     }
+}
+
+/// `bpi review|security-audit|test-audit`: run one sandboxed subagent per target project in parallel.
+priv fn audit_cmd(kind: AuditKind, a: AuditArgs) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let cfg = load_config()
+    let (provider, picked_model) = effective_choice(cfg, a.provider.clone(), a.model.clone())
+    let ep = try {
+        resolve_endpoint(provider.clone(), a.base_url.clone(), picked_model, a.api_key.clone())?
+    } catch {
+        e => {
+            say_err("bpi: ${e.detail}")
+            return 2
+        },
+    }
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => {
+            say_err("bpi: cannot find my own binary")
+            return 1
+        },
+    }
+    let targets: Vec<str> = if a.projects.len() > 0 {
+        scan_projects(a.projects.clone())
+    } else {
+        let target = try { std.path.resolve(a.root.clone())? } catch { std.sys.IoError { .. } => a.root.clone() }
+        [target]
+    }
+    if targets.len() == 0 {
+        say_err("bpi: no projects found under ${a.projects}")
+        return 1
+    }
+    let config = AuditConfig {
+        exe,
+        provider,
+        base_url: ep.base_url.clone(),
+        model: ep.model.clone(),
+        api_key: a.api_key.clone(),
+        max_turns: a.max_turns,
+        timeout_s: a.timeout_s,
+        keep: a.keep,
+    }
+    let tasks: Vec<AuditTask> = []
+    let cleanups: Vec<AuditCleanup> = []
+    let i: u64 = 0
+    while i < targets.len() {
+        let task = prepare_audit_task(kind, targets[i].clone(), config.clone(), i)
+        let cleanup = cleanup_of(task)
+        cleanups.push(cleanup)
+        tasks.push(task)
+        i += 1
+    }
+    let results = run_audit_tasks(tasks)
+    for c in cleanups { cleanup_audit(c, a.keep) }
+    let report = ""
+    let failures: u64 = 0
+    let name = audit_kind_name(kind)
+    for r in results {
+        report.push("== ${r.label} (${name}) ==\n${r.text}\n\n")
+        if !r.ok { failures += 1 }
+    }
+    std.sys.Stdio.write_out(report) ?? ()
+    if a.out.len() > 0 {
+        try { std.sys.Fs.write_atomic(a.out.clone(), std.bytes.of_str(report))? } catch {
+            std.sys.IoError { .. } => {
+                say_err("bpi: cannot write ${a.out}")
+                return 1
+            },
+        }
+    }
+    if failures > 0 { 1 } else { 0 }
 }
