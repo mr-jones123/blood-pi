@@ -21,7 +21,11 @@ test "session layout uses rules, code panels and a two-line footer across palett
     for style in 1..4 {
         let app = tui.TestApp.new<TuiMsg>(100, 30)
         app.draw { mut v => draw_tui(tui_test_state(style), mut v) }
-        assert app.row(0).contains("Create hello.blood")
+        assert app.row(0).starts_with(" › Create hello.blood")
+        assert app.row(1).trim().is_empty()
+        assert app.row(2).starts_with(" • write  hello.blood")
+        assert app.row(10).trim().is_empty()
+        assert !app.contains("╭") && !app.contains("│") && !app.contains("╰")
         assert app.contains("pub fn main()")
         assert app.row(25).contains("────────")
         assert app.row(27).contains("────────")

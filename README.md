@@ -187,7 +187,8 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
 
 `bpi tui` puts a scrollable conversation above the editor. The footer shows the workspace,
 status, model and thinking level. `--demo` previews a three-turn coding session.
-Each model turn gets a new accent from a repeating six-color palette. Write and edit calls
+Prompts and model turns are grouped in borderless, shaded blocks. Each model turn gets
+an accent from a repeating six-color palette. Write and edit calls
 show the proposed code, with the tool result below it. The TUI asks `bpi run` for
 `--turn-events` so multiple tools in one model response share a color. Without that flag
 the headless JSONL format is unchanged.
