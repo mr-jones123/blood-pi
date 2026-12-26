@@ -15,6 +15,7 @@ Docs for the new pieces:
 - `docs/search-index.md` — `bpi search` warm workspace index and its measurements
 - `docs/tools-and-capabilities.md` — read paging/images, model caps, tool scope, supervisor, budgets, C API
 - `docs/login.md` — `bpi login` OAuth flows and what is still missing
+- `docs/sandbox-and-audits.md` — kernel Seatbelt sandbox, sandboxed subagents and audit commands
 - `docs/research/read-tool-compare-2026-12.md` — pi vs bpi `read` comparison
 
 ## Quick start
@@ -62,6 +63,11 @@ bpi tui --style 2 --provider deepseek
 # OAuth login (see docs/login.md)
 ./bpi login --provider anthropic
 ./bpi login --provider openai-codex
+
+# Sandboxed audit subagents (see docs/sandbox-and-audits.md)
+./bpi review --root ./project
+./bpi security-audit --root ./project --out security.md
+./bpi test-audit --projects /Users/xy/Programming/Self-Projects
 ```
 
 `--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
@@ -177,6 +183,8 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/grep.blood` | `service Grep`, `Grep.Bgrep` (bgrep child), `parse_bgrep_json` |
 | `src/search_index.blood` | `SearchIndex` warm in-process index: `build`, `search`, `refresh`; `bpi search` |
 | `src/supervisor.blood` | process supervisor: `LineLog`, `RunState`, `supervise`, `drain_ready`, `stop`, `reap` |
+| `src/sandbox.blood` | kernel Seatbelt policy/profile, sandboxed bash/Python commands, child environment snapshots |
+| `src/subagent.blood` | disposable worktree preparation, project scanning, sandboxed audit subagent runner |
 | `src/capi.blood` | `@export` C-ABI functions (`bpi_capi_version`, `bpi_tool_count`, `bpi_trimmed_len`) |
 | `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, loopback callback + state check, paste fallback, token bodies/parsing, 0600 token store, refresh/`ensure_access` |
 | `src/events.blood` | `Event` enum, `event_line` |
@@ -277,6 +285,15 @@ Tests run without sockets, without a model and without bgrep where they do not n
 `Transport.Replay`/`Refuse` feed recorded or synthetic SSE, `Llm.Scripted` replays fixed
 answers, `std.sys.MemFs` backs filesystem tools, `std.tasks.Tasks.Deterministic` drives
 timeouts. Grep tests use real temp directories because `bgrep` reads the real filesystem.
+
+## Sandbox and audit commands (see docs/sandbox-and-audits.md)
+
+`bpi review`, `bpi security-audit` and `bpi test-audit` run parallel `bpi run` subagents, each in its own disposable
+git worktree (or a read-only policy outside git) with one sandbox policy per subagent. Each target's shell commands
+run through `/usr/bin/sandbox-exec` with writes restricted to the worktree/temp/git metadata and network denied; the
+original project is untouched and worktrees are cleaned up after the run. `--projects DIR` audits every main git
+project directly under `DIR`, e.g. `/Users/xy/Programming/Self-Projects`. The same sandbox wraps the `bash` tool and
+Python REPL for normal `bpi run`/TUI execution. See `docs/sandbox-and-audits.md`.
 
 ## Limits and known gaps
 
