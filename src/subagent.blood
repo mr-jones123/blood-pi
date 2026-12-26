@@ -105,8 +105,8 @@ pub fn scan_projects(parent: str) -> Vec<str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] }
     for e in entries {
         if e.kind != .Dir || e.name.starts_with(".") { continue }
-        let project = std.path.join(base.clone(), e.name)
-        let dot = std.path.join(project.clone(), ".git")
+        let project = std.path.join(base, e.name)
+        let dot = std.path.join(project, ".git")
         let main_repo = try { std.sys.Fs.stat(dot)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
         if main_repo { out.push(project) }
     }
@@ -136,9 +136,9 @@ pub fn audit_prompt(kind: AuditKind, project: str) -> str {
 pub fn prepare_audit_task(kind: AuditKind, target: str, cfg: AuditConfig, seq: u64) -> AuditTask
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let original = abs_path(target)
-    let label = try { std.path.file_name(original.clone())? } catch { std.NotFound { .. } => original.clone() }
-    let prompt = audit_prompt(kind, label.clone())
-    let is_dir = try { std.sys.Fs.stat(original.clone())?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    let label = try { std.path.file_name(original)? } catch { std.NotFound { .. } => original.clone() }
+    let prompt = audit_prompt(kind, label)
+    let is_dir = try { std.sys.Fs.stat(original)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
     if !is_dir {
         return AuditTask {
             label,
@@ -159,17 +159,17 @@ pub fn prepare_audit_task(kind: AuditKind, target: str, cfg: AuditConfig, seq: u
             prepare_error: "not a directory: ${original}",
         }
     }
-    let repo_raw = git_output(original.clone(), ["rev-parse", "--show-toplevel"]) ?? ""
+    let repo_raw = git_output(original, ["rev-parse", "--show-toplevel"]) ?? ""
     let repo = if repo_raw.len() > 0 { abs_path(repo_raw) } else { "" }
     if repo.len() > 0 {
         let base = "/private/tmp/bpi-subagent-${std.sys.Process.pid()}-${seq}"
-        let made = try { std.sys.Fs.make_dir_all(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let made = try { std.sys.Fs.make_dir_all(base)?; true } catch { std.sys.IoError { .. } => false }
         if made {
-            let worktree = std.path.join(base.clone(), "work")
-            let added = git_ok(repo.clone(), ["worktree", "add", "--detach", worktree.clone(), "HEAD"])
+            let worktree = std.path.join(base, "work")
+            let added = git_ok(repo, ["worktree", "add", "--detach", worktree.clone(), "HEAD"])
             if added {
-                let gitdir = std.path.join(repo.clone(), ".git")
-                let git_exists = try { std.sys.Fs.exists(gitdir.clone())? } catch { std.sys.IoError { .. } => false }
+                let gitdir = std.path.join(repo, ".git")
+                let git_exists = try { std.sys.Fs.exists(gitdir)? } catch { std.sys.IoError { .. } => false }
                 let extra: Vec<str> = if git_exists { [gitdir] } else { [] }
                 let env = sandbox_env(extra, false)
                 return AuditTask {
@@ -191,7 +191,7 @@ pub fn prepare_audit_task(kind: AuditKind, target: str, cfg: AuditConfig, seq: u
                     prepare_error: "",
                 }
             }
-            let _ = try { std.sys.Fs.remove_tree(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
         }
     }
     let env = sandbox_env([], true)
@@ -229,14 +229,14 @@ pub fn cleanup_of(task: AuditTask) -> AuditCleanup {
 pub fn cleanup_audit(cleanup: AuditCleanup, keep: bool) needs { std.sys.Fs, std.sys.Process } {
     if keep || cleanup.worktree.len() == 0 { return }
     if cleanup.repo.len() > 0 && cleanup.worktree.len() > 0 {
-        let _ = git_ok(cleanup.repo.clone(), ["worktree", "remove", "--force", cleanup.worktree.clone()])
-        let _ = git_ok(cleanup.repo.clone(), ["worktree", "prune"])
+        let _ = git_ok(cleanup.repo, ["worktree", "remove", "--force", cleanup.worktree.clone()])
+        let _ = git_ok(cleanup.repo, ["worktree", "prune"])
     }
     if cleanup.worktree.len() > 0 {
-        let _ = try { std.sys.Fs.remove_tree(cleanup.worktree.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(cleanup.worktree)?; true } catch { std.sys.IoError { .. } => false }
     }
     if cleanup.base.len() > 0 {
-        let _ = try { std.sys.Fs.remove_tree(cleanup.base.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(cleanup.base)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -253,8 +253,8 @@ priv fn parse_audit_events(stdout: str) -> ParsedAudit {
         match kind {
             .Some(k) => {
                 if k == "text" {
-                    let delta = try { c.field("delta")?.as_str()? } catch { std.json.Bad { .. } => "" }
-                    text.push(delta)
+                    let delta: Option<str> = try { .Some(c.field("delta")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    if delta is .Some(d) { text.push(d) }
                 } else if k == "done" {
                     done = true
                     final_text = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => text.clone() }
@@ -301,10 +301,10 @@ pub fn run_subagent_task(task: AuditTask) -> AuditResult needs { std.sys.Process
     args.push("${task.max_turns}")
     args.push("-p")
     args.push(task.prompt.clone())
-    let base_cmd = std.sys.command(task.exe.clone())
+    let base_cmd = std.sys.command(task.exe)
     for a in args { std.sys.arg(mut base_cmd, a) }
-    let cmd = command_with_env(base_cmd, task.env.clone())
-    std.sys.in_dir(mut cmd, task.root.clone())
+    let cmd = command_with_env(base_cmd, task.env)
+    std.sys.in_dir(mut cmd, task.root)
     std.sys.timeout(mut cmd, task.timeout_ns)
     let out = try { std.sys.Process.run(cmd)? } catch {
         std.sys.Nonzero { output } => output,

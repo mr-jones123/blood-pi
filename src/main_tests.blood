@@ -152,6 +152,7 @@ test "audit commands parse project and provider flags" {
             assert a.out == "report.md"
             assert a.max_turns == 3
             assert a.keep == false
+            assert a.list == false
         },
         _ => assert false,
     }

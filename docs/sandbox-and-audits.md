@@ -29,7 +29,8 @@ bpi test-audit --projects /Users/xy/Programming/Self-Projects
 ```
 
 `review`, `security-audit` and `test-audit` share `AuditArgs` (`--root`, `--projects`, provider/model flags,
-`--max-turns`, `--timeout-s`, `--out`, `--keep`).
+`--max-turns`, `--timeout-s`, `--out`, `--keep`, `--list`). `--list` prints the discovered targets and exits without
+calling a model.
 
 - `--projects DIR` scans direct child directories that are main git repositories (a `.git` directory), skipping hidden
   folders and linked worktrees (`.git` file). `--root` audits one explicit folder.

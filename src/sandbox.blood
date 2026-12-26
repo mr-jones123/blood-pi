@@ -24,10 +24,10 @@ priv fn temp_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let candidates: Vec<str> = ["/private/tmp", "/tmp"]
     for c in candidates { roots.push(resolved_path(c)) }
     if std.sys.Env.var("TMPDIR") is .Some(v) {
-        if v.len() > 0 { roots.push(resolved_path(v.clone())) }
+        if v.len() > 0 { roots.push(resolved_path(v)) }
     }
     if std.sys.Env.var("TMP") is .Some(v) {
-        if v.len() > 0 { roots.push(resolved_path(v.clone())) }
+        if v.len() > 0 { roots.push(resolved_path(v)) }
     }
     let uniq: Vec<str> = []
     for r in roots {
@@ -80,10 +80,6 @@ pub fn sandbox_add_writable(policy: SandboxPolicy, root: str) -> SandboxPolicy n
     SandboxPolicy { workspace: policy.workspace.clone(), writable_roots: roots, allow_network: policy.allow_network }
 }
 
-pub fn sandbox_allow_network(policy: SandboxPolicy, allow: bool) -> SandboxPolicy {
-    SandboxPolicy { workspace: policy.workspace.clone(), writable_roots: policy.writable_roots.clone(), allow_network: allow }
-}
-
 priv fn sbpl_quote(text: str) -> str {
     let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
     "\"${escaped}\""
@@ -109,12 +105,15 @@ pub fn seatbelt_profile(policy: SandboxPolicy) -> str {
 
 /// Wraps `program`/`args` in `sandbox-exec` when `profile` is non-empty; otherwise builds a plain command.
 pub fn wrapped_command_profile(program: str, args: Vec<str>, profile: str) -> std.sys.Command {
-    let cmd = if profile.len() > 0 { std.sys.command("/usr/bin/sandbox-exec") } else { std.sys.command(program.clone()) }
     if profile.len() > 0 {
+        let cmd = std.sys.command("/usr/bin/sandbox-exec")
         std.sys.arg(mut cmd, "-p")
         std.sys.arg(mut cmd, profile)
         std.sys.arg(mut cmd, program)
+        for a in args { std.sys.arg(mut cmd, a) }
+        return cmd
     }
+    let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd
 }

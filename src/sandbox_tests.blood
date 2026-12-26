@@ -10,7 +10,7 @@ test "seatbelt profile denies by default, allows only listed writes, and toggles
     assert text.contains("(subpath \"/private/tmp\")")
     assert text.contains("(literal \"/dev/null\")")
     assert !text.contains("(allow network*)")
-    let online = sandbox_allow_network(p, true)
+    let online = SandboxPolicy { workspace: "/tmp/w", writable_roots: ["/tmp/w"], allow_network: true }
     assert seatbelt_profile(online).contains("(allow network*)")
 }
 

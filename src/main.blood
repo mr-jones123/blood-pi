@@ -148,6 +148,9 @@ pub struct AuditArgs {
     /// Keep subagent worktrees for inspection
     @cli.Command(help: "Keep subagent worktrees for inspection")
     keep: bool = false,
+    /// List the projects that would be audited and exit without calling a model
+    @cli.Command(help: "List the projects that would be audited and exit without calling a model")
+    list: bool = false,
 }
 
 /// Flags for `bpi login`.
@@ -282,7 +285,7 @@ priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken, caps: ModelCa
     needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let names = tool_selection(args.tools) ?? all_tool_names()
     if args.context == "repl" {
-        if spawn_repl(args.root.clone()) is .Some(r) {
+        if spawn_repl(args.root) is .Some(r) {
             let guard = std.sync.Mutex.new(move r)
             provide { Tools.Console(move guard, true, move names, caps) } {
                 run_once(args)
@@ -384,7 +387,7 @@ priv fn bench_grep(b: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
 
 /// Starts the interpreter, or reports why it could not start and answers `None`.
 priv fn spawn_repl(root: str) -> Option<Repl> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let r = try { Repl.spawn_at(root.clone())? } catch {
+    let r = try { Repl.spawn_at(root)? } catch {
         std.sys.IoError { .. } => {
             emit(Event.Error { message: "bpi: could not start python3" })
             return .None
@@ -592,10 +595,26 @@ priv fn setup_cmd() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sy
 /// `bpi review|security-audit|test-audit`: run one sandboxed subagent per target project in parallel.
 priv fn audit_cmd(kind: AuditKind, a: AuditArgs) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let targets: Vec<str> = if a.projects.len() > 0 {
+        scan_projects(a.projects)
+    } else {
+        let target = try { std.path.resolve(a.root)? } catch { std.sys.IoError { .. } => a.root.clone() }
+        [target]
+    }
+    if targets.len() == 0 {
+        say_err("bpi: no projects found under ${a.projects}")
+        return 1
+    }
+    if a.list {
+        for target in targets {
+            std.sys.Stdio.write_out("${target}\n") ?? ()
+        }
+        return 0
+    }
     let cfg = load_config()
-    let (provider, picked_model) = effective_choice(cfg, a.provider.clone(), a.model.clone())
+    let (provider, picked_model) = effective_choice(cfg, a.provider, a.model)
     let ep = try {
-        resolve_endpoint(provider.clone(), a.base_url.clone(), picked_model, a.api_key.clone())?
+        resolve_endpoint(provider, a.base_url, picked_model, a.api_key)?
     } catch {
         e => {
             say_err("bpi: ${e.detail}")
@@ -607,16 +626,6 @@ priv fn audit_cmd(kind: AuditKind, a: AuditArgs) -> u8
             say_err("bpi: cannot find my own binary")
             return 1
         },
-    }
-    let targets: Vec<str> = if a.projects.len() > 0 {
-        scan_projects(a.projects.clone())
-    } else {
-        let target = try { std.path.resolve(a.root.clone())? } catch { std.sys.IoError { .. } => a.root.clone() }
-        [target]
-    }
-    if targets.len() == 0 {
-        say_err("bpi: no projects found under ${a.projects}")
-        return 1
     }
     let config = AuditConfig {
         exe,
@@ -632,7 +641,7 @@ priv fn audit_cmd(kind: AuditKind, a: AuditArgs) -> u8
     let cleanups: Vec<AuditCleanup> = []
     let i: u64 = 0
     while i < targets.len() {
-        let task = prepare_audit_task(kind, targets[i].clone(), config.clone(), i)
+        let task = prepare_audit_task(kind, targets[i].clone(), config, i)
         let cleanup = cleanup_of(task)
         cleanups.push(cleanup)
         tasks.push(task)
@@ -649,7 +658,7 @@ priv fn audit_cmd(kind: AuditKind, a: AuditArgs) -> u8
     }
     std.sys.Stdio.write_out(report) ?? ()
     if a.out.len() > 0 {
-        try { std.sys.Fs.write_atomic(a.out.clone(), std.bytes.of_str(report))? } catch {
+        try { std.sys.Fs.write_atomic(a.out, std.bytes.of_str(report))? } catch {
             std.sys.IoError { .. } => {
                 say_err("bpi: cannot write ${a.out}")
                 return 1

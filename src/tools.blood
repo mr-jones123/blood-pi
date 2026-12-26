@@ -279,7 +279,7 @@ priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 }
 
 priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let cmd = sandboxed_bash(a.command.clone(), root, a.timeout_ms * 1_000_000)
+    let cmd = sandboxed_bash(a.command, root, a.timeout_ms * 1_000_000)
     let output = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return fail_text("could not start bash"),
         std.sys.Nonzero { output } => output,
