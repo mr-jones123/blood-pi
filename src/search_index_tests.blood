@@ -1,0 +1,58 @@
+namespace blood_pi
+
+test "a warm index finds lines with path, line number and text" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("work/src"))?
+        let root = t.join("work")?
+        std.sys.Fs.write(std.path.join(root, "src/a.blood"), std.bytes.of_str("fn alpha()\nneedle needle\nfn beta()\n"))?
+        std.sys.Fs.write(std.path.join(root, "src/b.blood"), std.bytes.of_str("no match here\nneedle at two\n"))?
+        let idx = SearchIndex.build(root)
+        assert idx.files.len() == 2
+        let hits = idx.search("needle")?
+        assert hits.len() == 2
+        assert hits[0].path == "src/a.blood"
+        assert hits[0].line == 2
+        assert hits[0].text == "needle needle"
+        assert hits[1].path == "src/b.blood"
+        assert hits[1].line == 2
+        let none = idx.search("absent")?
+        assert none.len() == 0
+        let bad = try {
+            let _ = idx.search("unclosed(")?
+            false
+        } catch {
+            GrepError { .. } => true,
+        }
+        assert bad
+    }
+}
+
+test "refresh reflects edits, new files and removals" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("work/src"))?
+        let root = t.join("work")?
+        let a = std.path.join(root, "src/a.blood")
+        let b = std.path.join(root, "src/b.blood")
+        std.sys.Fs.write(a, std.bytes.of_str("one\nneedle before\n"))?
+        std.sys.Fs.write(b, std.bytes.of_str("needle in b\n"))?
+        let idx = SearchIndex.build(root)
+        let before = idx.search("needle")?
+        assert before.len() == 2
+        std.sys.Fs.write(a, std.bytes.of_str("one\nneedle after\n"))?
+        std.sys.Fs.write(std.path.join(root, "src/c.blood"), std.bytes.of_str("needle new\n"))?
+        std.sys.Fs.remove(b)?
+        let warm = idx.search("needle")?
+        assert warm.len() == 2
+        let _ = idx.refresh()
+        let hits = idx.search("needle")?
+        assert hits.len() == 2
+        assert hits[0].path == "src/a.blood"
+        assert hits[0].text == "needle after"
+        assert hits[1].path == "src/c.blood"
+        assert hits[1].line == 1
+    }
+}

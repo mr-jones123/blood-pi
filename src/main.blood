@@ -8,6 +8,8 @@ pub enum Command {
     Run(RunArgs),
     /// Time the grep tool against a directory
     Benchgrep(BenchArgs),
+    /// Search a directory through the warm in-process index
+    Search(SearchArgs),
     /// List the model providers bpi knows
     Providers,
     /// Interactive coding session
@@ -103,6 +105,32 @@ pub struct BenchArgs {
     root: str = ".",
 }
 
+/// Flags for `bpi search`.
+@derive(cli.Command)
+pub struct SearchArgs {
+    /// Directory to index
+    @cli.Command(help: "Directory to index")
+    root: str = ".",
+    /// Single pattern to search
+    @cli.Command(help: "Single pattern to search")
+    pattern: str = "",
+    /// File with one pattern per line (measurement mode)
+    @cli.Command(help: "File with one pattern per line (measurement mode)")
+    queries: str = "",
+    /// Repetitions per query
+    @cli.Command(help: "Repetitions per query")
+    reps: u64 = 1,
+    /// Print matching lines for `--pattern`
+    @cli.Command(help: "Print matching lines for --pattern")
+    show_hits: bool = false,
+    /// Write hits from the queries mode to this file
+    @cli.Command(help: "Write hits from the queries mode to this file")
+    dump: str = "",
+    /// Refresh the index before each query to measure its cost
+    @cli.Command(help: "Refresh the index before each query")
+    refresh: bool = false,
+}
+
 /// Writes one event as a JSON line to stdout.
 priv fn emit(ev: Event) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(event_line(ev)) ?? ()
@@ -156,6 +184,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             0
         },
         .Benchgrep(b) => provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(b) },
+        .Search(s) => provide { std.sys.Host } { search_cmd(s) },
         .Run(args) => {
             if !valid_thinking(args.thinking) {
                 say_err("bpi: --thinking must be auto, low, medium, or high")
@@ -213,6 +242,78 @@ priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken) -> u8
             run_once(args)
         }
     }
+}
+
+/// `bpi search`: warm index, one pattern or a queries file, with microsecond timings.
+priv fn search_cmd(s: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let idx = SearchIndex.build(s.root)
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.write_out("build ${(t1 - t0) / 1_000_000} ms files=${idx.files.len()}\n") ?? ()
+    if s.pattern.len() > 0 {
+        let q0 = std.perf.now_ns()
+        let hs = try { idx.search(s.pattern)? } catch { GrepError { .. } => [] }
+        let q1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("${(q1 - q0) / 1000} us hits=${hs.len()}\n") ?? ()
+        if s.show_hits {
+            for h in hs { std.sys.Stdio.write_out("${h.path}:${h.line}: ${h.text}\n") ?? () }
+        }
+    }
+    if s.queries.len() > 0 {
+        let qtext = try { std.sys.Fs.read_text(s.queries)? } catch {
+            std.sys.IoError { .. } => {
+                say_err("bpi: cannot read ${s.queries}")
+                return 1
+            },
+            std.Malformed { .. } => {
+                say_err("bpi: ${s.queries} is not UTF-8")
+                return 1
+            },
+        }
+        let dump = ""
+        let refresh_ns: u64 = 0
+        let qi: u64 = 0
+        for line in qtext.lines() {
+            let q = line.clone()
+            if q.trim().len() == 0 { continue }
+            let times: Vec<u64> = []
+            let hits: Vec<GrepHit> = []
+            let r: u64 = 0
+            while r < s.reps {
+                if s.refresh {
+                    let r0 = std.perf.now_ns()
+                    let _ = idx.refresh()
+                    refresh_ns += std.perf.now_ns() - r0
+                }
+                let q0 = std.perf.now_ns()
+                let hs = try { idx.search(q)? } catch { GrepError { .. } => [] }
+                let q1 = std.perf.now_ns()
+                times.push(q1 - q0)
+                hits = hs
+                r += 1
+            }
+            times.sort()
+            let us = times[times.len() / 2] / 1000
+            std.sys.Stdio.write_out("${us} us hits=${hits.len()} | ${q}\n") ?? ()
+            if s.dump.len() > 0 {
+                dump.push("@@ ${qi}\n")
+                for h in hits { dump.push("${h.path}\t${h.line}\t${h.text}\n") }
+            }
+            qi += 1
+        }
+        if s.refresh {
+            std.sys.Stdio.write_out("refresh ${refresh_ns / 1000} us total\n") ?? ()
+        }
+        if s.dump.len() > 0 {
+            try { std.sys.Fs.write_atomic(s.dump, std.bytes.of_str(dump))? } catch {
+                std.sys.IoError { .. } => {
+                    say_err("bpi: cannot write ${s.dump}")
+                    return 1
+                },
+            }
+        }
+    }
+    0
 }
 
 /// Timed driver for the grep tool: `bpi benchgrep --root DIR -p PATTERN` prints `ms hits`.

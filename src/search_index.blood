@@ -1,0 +1,158 @@
+namespace blood_pi
+
+/// One file held by the warm in-process index.
+pub struct IndexedFile {
+    path: str
+    text: str
+    len: u64
+    modified_ns: i64
+    lines: Vec<u64>
+}
+
+/// A directory tree loaded once into memory so repeated searches do not spawn a
+/// search process or re-read the files from disk.
+pub struct SearchIndex {
+    root: str
+    files: Vec<IndexedFile>
+}
+
+priv fn indexed_path(root: str, rel: str) -> str {
+    if rel.starts_with("/") { rel.clone() } else { std.path.join(root, rel) }
+}
+
+priv fn walk_indexed(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = indexed_path(root, rel)
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let child = if rel.len() == 0 { e.name.clone() } else { std.path.join(rel, e.name) }
+        match e.kind {
+            .Dir => {
+                if e.name == ".git" || e.name == ".blood" || e.name == "node_modules" || e.name == "target" {
+                    continue
+                }
+                walk_indexed(root, child, mut out)
+            }
+            .File => out.push(child),
+            _ => (),
+        }
+    }
+}
+
+priv fn line_starts(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' { starts.push(i + 1) }
+        i += 1
+    }
+    starts
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(st)
+}
+
+priv fn indexed_file(root: str, rel: str) -> Option<IndexedFile> needs { std.sys.Fs } {
+    let full = indexed_path(root, rel)
+    let .Some(st) = stat_of(full) else { return .None }
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(IndexedFile { path: rel.clone(), text: text.clone(), len: st.len, modified_ns: st.modified.ns, lines: line_starts(text) })
+}
+
+priv fn pop_file(mut files: Vec<IndexedFile>) -> Option<IndexedFile> {
+    if files.len() == 0 { return .None }
+    let f = try { files.pop()? } catch { std.NotFound { .. } => return .None }
+    .Some(move f)
+}
+
+/// Line index and text of `offset` inside `f`; the 1-based line number and the line without its newline.
+priv fn line_at(f: IndexedFile, offset: u64) -> (u64, str) {
+    let lo: u64 = 0
+    let hi: u64 = f.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if f.lines[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    let start = f.lines[lo]
+    let end = if lo + 1 < f.lines.len() { f.lines[lo + 1] - 1 } else { f.text.len() }
+    (lo + 1, f.text[start..end].clone())
+}
+
+pub fn SearchIndex.build(root: str) -> SearchIndex needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    walk_indexed(root, "", mut paths)
+    paths.sort()
+    let files: Vec<IndexedFile> = []
+    for rel in paths {
+        if indexed_file(root, rel) is .Some(f) { files.push(f) }
+    }
+    SearchIndex { root: root.clone(), files }
+}
+
+/// Reload only files whose length or modification time changed; drop deleted ones and add new ones.
+pub fn SearchIndex.refresh(mut idx: SearchIndex) -> u64 needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    walk_indexed(idx.root, "", mut paths)
+    paths.sort()
+    let out: Vec<IndexedFile> = []
+    let reloaded: u64 = 0
+    let j = paths.len()
+    while j > 0 {
+        j -= 1
+        let rel = paths[j]
+        while idx.files.len() > 0 && idx.files[idx.files.len() - 1].path > rel {
+            let _ = try { idx.files.pop()? } catch { std.NotFound { .. } => break }
+        }
+        let kept = false
+        let stale = false
+        if idx.files.len() > 0 && idx.files[idx.files.len() - 1].path == rel {
+            if pop_file(mut idx.files) is .Some(old) {
+                let full = indexed_path(idx.root, rel)
+                if stat_of(full) is .Some(st) {
+                    if st.len == old.len && st.modified.ns == old.modified_ns {
+                        out.push(move old)
+                        kept = true
+                    } else { stale = true }
+                } else { stale = true }
+            } else { stale = true }
+        }
+        if !kept {
+            if stale { reloaded += 1 }
+            if indexed_file(idx.root, rel) is .Some(f) {
+                out.push(move f)
+                if !stale { reloaded += 1 }
+            }
+        }
+    }
+    out.reverse()
+    idx.files = move out
+    reloaded
+}
+
+/// All lines in the index whose text contains a match of `pattern`.
+pub fn SearchIndex.search(idx: SearchIndex, pattern: str) -> Vec<GrepHit> fails { GrepError } {
+    let matcher = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch {
+        regex.Refused { .. } => fail GrepError { detail: "bad pattern ${pattern}" },
+    }
+    let hits: Vec<GrepHit> = []
+    for f in idx.files {
+        let spans = regex.find_all(matcher, f.text)
+        let last_line: u64 = 0
+        let k: u64 = 0
+        while k < spans.len() {
+            if spans[k].hi > spans[k].lo {
+                let (line, text) = line_at(f, spans[k].lo)
+                if line != last_line {
+                    hits.push(GrepHit { path: f.path.clone(), line, text })
+                    last_line = line
+                }
+            }
+            k += 1
+        }
+    }
+    hits
+}

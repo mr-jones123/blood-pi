@@ -10,6 +10,7 @@ test "the run subcommand parses its flags" {
             assert a.context == "full"
         },
         .Benchgrep(_) => assert false,
+        .Search(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -23,6 +24,7 @@ test "the benchgrep subcommand parses its flags" {
             assert b.pattern == "TODO"
         },
         .Run(_) => assert false,
+        .Search(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -47,6 +49,7 @@ test "a bare invocation is a usage error, and run defaults are what run gets" {
             assert a.context == "full"
         },
         .Benchgrep(_) => assert false,
+        .Search(_) => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -85,4 +88,17 @@ test "run accepts only supported thinking levels" {
     for level in ["auto", "low", "medium", "high"] { assert valid_thinking(level) }
     assert !valid_thinking("")
     assert !valid_thinking("max")
+}
+
+test "the search subcommand parses its flags" {
+    let c = cli.parse<Command>(["search", "--root", "/tmp/x", "--pattern", "TODO", "--reps", "3"])?
+    match c {
+        .Search(s) => {
+            assert s.root == "/tmp/x"
+            assert s.pattern == "TODO"
+            assert s.reps == 3
+            assert s.queries == ""
+        },
+        _ => assert false,
+    }
 }

@@ -140,6 +140,20 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 
 Everything is one Blood namespace, `blood_pi`; no file imports, names resolve by package.
 
+## Warm search index (`bpi search`)
+
+`bpi search --root DIR --pattern PAT` loads the directory's text files once into an
+in-memory `SearchIndex` (text + line offsets) and answers searches in-process instead of
+spawning `bgrep` per call. `--queries FILE --reps N [--refresh]` measures a query workload;
+`--dump FILE` writes every query's hits. `SearchIndex.refresh` reloads only files whose
+length or mtime changed, and adds new or drops deleted ones; call it when the tree may have
+changed (a full pass costs ~1.5 ms on the 516-file corpus).
+
+Measured on a frozen 516-file / 17 MB corpus and 20 queries, 3 interleaved rounds:
+bgrep-spawn median 6.00 ms/query (sum 154 ms) vs index 0.89 ms (sum 20.6 ms) — 6.7x;
+build 17 ms warm, 91 ms cold; query + refresh 2.36 ms (2.5x); peak RSS 46 MB vs 8.5 MB.
+All 20 hit sets matched `bgrep` exactly, and refresh picks up edits, additions and removals.
+
 ## Tests and checks
 
 ```sh
