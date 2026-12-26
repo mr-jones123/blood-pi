@@ -34,7 +34,8 @@ blood build blood_pi.main -o ./bpi
 
 bpi providers                     # the provider table
 
-# Interactive chat and a sample coding session
+# Interactive chat (also the default: bare `bpi` opens the TUI)
+bpi
 bpi tui
 bpi tui --demo
 bpi tui --style 2 --provider deepseek
@@ -317,10 +318,17 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
 - `docs/search-index.md`, `docs/tools-and-capabilities.md`, `docs/login.md` — the new features above.
 
 
-## TUI (`bpi tui`)
+## TUI (`bpi`, `bpi tui`)
 
-`bpi tui` puts a scrollable conversation above the editor. The footer shows the workspace,
-status, model and thinking level. `--demo` previews a three-turn coding session.
+Bare `bpi` (no arguments) opens the TUI; `bpi tui` is the explicit subcommand. `--help`,
+`--version` and all other subcommands behave as before. The editor and transcript support
+Pi-style editing: **Ctrl-U** deletes to line start, **Ctrl-K** to line end, **Ctrl-A/Ctrl-E**,
+**Home/End**, **Delete**, and bracketed **paste** (sanitized and inserted at the caret).
+**Mouse drag** selects transcript text, highlights it, and copies on release (OSC 52 plus
+`pbcopy` when available); **Alt-C**, **Ctrl-Shift-C** and **Super-C** copy the active selection,
+**Ctrl-C** copies it instead of quitting, and **Esc** clears it. The mouse wheel scrolls the
+transcript. `bpi tui` puts a scrollable conversation above the editor. The footer shows the
+workspace, status, model and thinking level. `--demo` previews a three-turn coding session.
 Prompts and model turns are grouped in borderless, shaded blocks. Each model turn gets
 an accent from a repeating six-color palette. Write and edit calls
 show the proposed code, with the tool result below it. The TUI asks `bpi run` for
@@ -342,8 +350,8 @@ shows the working folder, model and thinking level. `auto` leaves reasoning to t
 `low`, `medium` and `high` send `reasoning_effort` (requires model support). Headless runs
 accept the same levels via `bpi run --thinking`.
 
-Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` scroll the transcript,
-`Ctrl-C` quits.
+Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` or the wheel scroll, and
+`Ctrl-C` quits when there is no active selection.
 
 How it runs: the TUI process never calls the model itself. A worker task takes prompts from a
 channel and spawns `bpi run --session <file> ... -p <prompt>` (the same binary, through

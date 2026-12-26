@@ -34,14 +34,22 @@ test "the benchgrep subcommand parses its flags" {
     }
 }
 
-test "a bare invocation is a usage error, and run defaults are what run gets" {
-    let empty = try {
-        let _ = cli.parse<Command>([])?
-        false
-    } catch {
-        cli.Usage { .. } => true,
+test "a bare invocation runs the TUI, and run defaults are what run gets" {
+    let empty: Vec<str> = []
+    let bare = parse_command(mut empty)?
+    match bare {
+        .Tui(a) => {
+            assert a.provider == ""
+            assert a.model == ""
+            assert a.demo == false
+        },
+        .Run(_) => assert false,
+        .Benchgrep(_) => assert false,
+        .Search(_) => assert false,
+        .Login(_) => assert false,
+        .Setup => assert false,
+        .Providers => assert false,
     }
-    assert empty
     let c = cli.parse<Command>(["run"])?
     match c {
         .Run(a) => {

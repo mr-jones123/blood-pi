@@ -20,7 +20,8 @@ priv fn tui_test_state(style: u64) -> TuiState {
 test "session layout uses rules, code panels and a two-line footer across palettes" {
     for style in 1..4 {
         let app = tui.TestApp.new<TuiMsg>(100, 30)
-        app.draw { mut v => draw_tui(tui_test_state(style), mut v) }
+        let s = tui_test_state(style)
+        app.draw { mut v => draw_tui(mut s, mut v) }
         assert app.row(0).starts_with(" › Create hello.blood")
         assert app.row(1).trim().is_empty()
         assert app.row(2).starts_with(" • write  hello.blood")
@@ -136,10 +137,10 @@ test "turn boundaries separate streamed code and preserve multiline tool preview
     assert s.rows[1].turn == s.rows[2].turn
     assert s.rows[2].text == "edit  a\nfirst\nsecond"
     let app = tui.TestApp.new<TuiMsg>(36, 9)
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.contains("second") && !app.contains("one")
     s.scroll = 5
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.contains("one")
 }
 
@@ -147,12 +148,12 @@ test "ember welcome fits the red cell above the prompt at both sizes" {
     let s = tui_test_state(1)
     s.rows.clear()
     let app = tui.TestApp.new<TuiMsg>(80, 24)
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.contains("⢴⣽⢿⣿⢿⢽⠝⠅")
     assert app.contains("Blood Pi")
     assert app.contains("^G Setup")
     app.resize(40, 16)
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
     assert app.contains("Blood Pi")
     assert app.contains("Explain this project")
@@ -167,7 +168,7 @@ test "setup isolates the prompt, switches models and moves selection to the foot
     let app = tui.TestApp.new<TuiMsg>(80, 24)
     press_setup(mut s, 'a', 0)
     press_setup(mut s, 'g', terminal.MOD_CTRL)
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.contains("Setup  /  ollama")
     assert app.contains("⢽⢿⢽⢕⠅⠁⠄⠑")
     press_setup(mut s, terminal.KEY_RIGHT, 0)
@@ -175,7 +176,7 @@ test "setup isolates the prompt, switches models and moves selection to the foot
     press_setup(mut s, terminal.KEY_LEFT, 0)
     press_setup(mut s, terminal.KEY_ENTER, 0)
     assert s.input == "a" && !s.busy
-    app.draw { mut v => draw_tui(s, mut v) }
+    app.draw { mut v => draw_tui(mut s, mut v) }
     assert !app.row(0).contains("other")
     assert app.row(22).contains("project")
     assert app.row(23).contains("other • high")
@@ -203,4 +204,62 @@ test "both setup fields cycle at every thinking level and cancel discards edits"
             assert s.setup.is_none() && s.settings.effort == level
         }
     }
+}
+
+test "ctrl+u deletes from the caret to the start of the prompt" {
+    let s = TuiState { rows: [], input: "hello world", caret: 5, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    let code = tui_key(mut s, terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert code == KEY_REDRAW
+    assert s.input == " world" && s.caret == 0
+}
+
+test "paste sanitizes and inserts at the caret" {
+    let s = TuiState { rows: [], input: "hi", caret: 1, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    assert tui_paste(mut s, "X\nY") == KEY_REDRAW
+    assert s.input == "hX Yi"
+    assert s.caret == 4
+}
+
+test "ctrl+u clears to line start, ctrl+k to line end, home and end move the caret" {
+    let s = TuiState { rows: [], input: "hello world", caret: 5, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    let _ = tui_key(mut s, terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert s.input == " world" && s.caret == 0
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_END, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.caret == 6
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_HOME, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.caret == 0
+    let _ = tui_key(mut s, terminal.Event.Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert s.input == "" && s.caret == 0
+}
+
+test "mouse drag selects transcript text and ctrl+c copies instead of quitting" {
+    let s = TuiState {
+        rows: [TuiRow { kind: 1, text: "hello" }, TuiRow { kind: 1, text: "world" }],
+        input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "",
+        view_w: 40, view_body: 10,
+    }
+    let _ = mouse_selection(mut s, terminal.MOUSE_PRESS, 0, 3, 0)
+    let _ = mouse_selection(mut s, terminal.MOUSE_DRAG, 0, 8, 0)
+    let _ = mouse_selection(mut s, terminal.MOUSE_DRAG, 0, 6, 2)
+    let _ = mouse_selection(mut s, terminal.MOUSE_RELEASE, 0, 6, 2)
+    assert selection_text(s) == .Some("hello\nwor")
+    let code = tui_key(mut s, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert code == KEY_COPY
+    let _ = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
+    assert selection_text(s) is .None
+    let quit = tui_key(mut s, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert quit == KEY_QUIT
+}
+
+test "selected transcript text is highlighted while it is drawn" {
+    let mut_s = TuiState {
+        rows: [TuiRow { kind: 1, text: "hello" }],
+        input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "",
+        select_anchor: .Some(TextPoint { row: 0, byte: 1 }),
+        select_focus: .Some(TextPoint { row: 0, byte: 4 }),
+    }
+    let app = tui.TestApp.new<TuiMsg>(40, 12)
+    app.draw { mut v => draw_tui(mut mut_s, mut v) }
+    assert app.contains("hello")
+    assert app.ansi_str().contains("48;2;255;85;85")
 }

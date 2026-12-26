@@ -2,7 +2,7 @@ namespace blood_pi
 
 /// bpi: a headless coding-agent harness in one binary.
 @derive(cli.Command)
-@cli.Command(name: "bpi", about: "A headless coding-agent harness", version: "0.1.0")
+@cli.Command(name: "bpi", about: "A coding-agent harness; bare bpi opens the TUI", version: "0.1.0")
 pub enum Command {
     /// Run one prompt through the loop and print one JSON event per line
     Run(RunArgs),
@@ -148,6 +148,11 @@ priv fn emit(ev: Event) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(event_line(ev)) ?? ()
 }
 
+priv fn parse_command(mut argv: Vec<str>) -> Command fails { cli.Usage } {
+    if argv.is_empty() { argv.push("tui") }
+    cli.parse<Command>(argv)?
+}
+
 priv fn valid_thinking(level: str) -> bool {
     level == "auto" || level == "low" || level == "medium" || level == "high"
 }
@@ -165,7 +170,8 @@ priv fn llm_error_text(e: LlmError) -> str {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let cmd = try { cli.parse<Command>(std.os.args())? } catch { u => return cli.report(u) }
+    let argv = std.os.args()
+    let cmd = try { parse_command(mut argv)? } catch { u => return cli.report(u) }
     match cmd {
         .Tui(a) => {
             let cfg = provide { std.sys.Host } { load_config() }

@@ -71,6 +71,12 @@ priv fn thinking(level: u64) -> str {
     levels[level].clone()
 }
 
+@derive(Copy, Eq, Show)
+pub struct TextPoint {
+    row: u64
+    byte: u64
+}
+
 /// Everything the TUI draws from.
 pub struct TuiState {
     rows: Vec<TuiRow>
@@ -89,6 +95,11 @@ pub struct TuiState {
     draft: ChatSettings = ChatSettings { model: "" }
     models: Vec<str> = []
     pending: str
+    select_anchor: Option<TextPoint> = .None
+    select_focus: Option<TextPoint> = .None
+    selecting: bool = false
+    view_w: u64 = 0
+    view_body: u64 = 0
 }
 
 /// Messages from the worker task into the UI.
@@ -119,6 +130,7 @@ pub const KEY_NONE: u8 = 0
 pub const KEY_REDRAW: u8 = 1
 pub const KEY_QUIT: u8 = 2
 pub const KEY_SUBMIT: u8 = 3
+pub const KEY_COPY: u8 = 4
 
 priv fn clip_chars(s: str, max: u64) -> str {
     if s.len() <= max { return s.clone() }
@@ -149,6 +161,29 @@ priv fn delete_before(s: str, at: u64) -> str {
     let out = s[0..b].clone()
     out.push(s[at..s.len()].clone())
     out
+}
+
+priv fn sanitize_paste(raw: str) -> str {
+    if terminal.has_term_hazard(raw) {
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        terminal.push_sanitized(mut b, raw, false)
+        std.bytes.Bytes.into_str_lossy(move b)
+    } else {
+        raw.clone()
+    }
+}
+
+pub fn tui_paste(mut s: TuiState, raw: str) -> u8 {
+    let clean = sanitize_paste(raw)
+    if clean.len() == 0 { return KEY_NONE }
+    if s.setup is .Some(.Model) {
+        s.draft.model.push(clean)
+        return KEY_REDRAW
+    }
+    if s.setup.is_some() { return KEY_NONE }
+    s.input = insert_at(s.input, s.caret, clean)
+    s.caret += clean.len()
+    KEY_REDRAW
 }
 
 priv fn next_boundary(s: str, at: u64) -> u64 {
@@ -250,20 +285,72 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return KEY_NONE }
+            if s.setup.is_none() && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SHIFT)) == 0 && (mods & terminal.MOD_SUPER) != 0 && code == 'c' {
+                if selection_text(s) is .Some(text) && text.len() > 0 { return KEY_COPY }
+                return KEY_NONE
+            }
+            if s.setup.is_none() && (mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_SHIFT)) == 0 && (mods & terminal.MOD_ALT) != 0 && code == 'c' {
+                if selection_text(s) is .Some(text) && text.len() > 0 { return KEY_COPY }
+                return KEY_NONE
+            }
             if mods & terminal.MOD_CTRL != 0 {
-                if code == 'c' { return KEY_QUIT }
+                if code == 'c' {
+                    if (mods & terminal.MOD_SHIFT) != 0 {
+                        if s.setup.is_none() && selection_text(s) is .Some(text) && text.len() > 0 { return KEY_COPY }
+                        return KEY_NONE
+                    }
+                    if s.setup.is_none() && selection_text(s) is .Some(text) && text.len() > 0 { return KEY_COPY }
+                    return KEY_QUIT
+                }
                 if code == 'g' && s.setup.is_none() {
                     s.draft = ChatSettings { model: s.settings.model.clone(), effort: s.settings.effort }
                     s.setup = .Some(.Model)
                     return KEY_REDRAW
                 }
-                if code == 'u' && s.setup is .Some(.Model) {
-                    s.draft.model = ""
-                    return KEY_REDRAW
+                if code == 'u' {
+                    if s.setup is .Some(.Model) {
+                        s.draft.model = ""
+                        return KEY_REDRAW
+                    }
+                    if s.setup.is_none() {
+                        s.input = s.input[s.caret..s.input.len()].clone()
+                        s.caret = 0
+                        return KEY_REDRAW
+                    }
+                    return KEY_NONE
+                }
+                if s.setup.is_none() {
+                    if code == 'a' { s.caret = 0; return KEY_REDRAW }
+                    if code == 'e' { s.caret = s.input.len(); return KEY_REDRAW }
+                    if code == 'k' {
+                        s.input = s.input[0..s.caret].clone()
+                        return KEY_REDRAW
+                    }
                 }
                 return KEY_NONE
             }
             if s.setup.is_some() { return setup_key(mut s, code) }
+            if code == terminal.KEY_ESCAPE {
+                if s.select_anchor.is_some() {
+                    s.select_anchor = .None
+                    s.select_focus = .None
+                    s.selecting = false
+                    return KEY_REDRAW
+                }
+                return KEY_NONE
+            }
+            if code == terminal.KEY_HOME { s.caret = 0; return KEY_REDRAW }
+            if code == terminal.KEY_END { s.caret = s.input.len(); return KEY_REDRAW }
+            if code == terminal.KEY_DELETE {
+                if s.caret < s.input.len() {
+                    let end = next_boundary(s.input, s.caret)
+                    let out = s.input[0..s.caret].clone()
+                    out.push(s.input[end..s.input.len()].clone())
+                    s.input = out
+                    return KEY_REDRAW
+                }
+                return KEY_NONE
+            }
             if code == terminal.KEY_TAB && mods == 0 {
                 s.style = if s.style == 3 { 1 } else { s.style + 1 }
                 s.scroll = 0
@@ -275,6 +362,9 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 s.pending = text
                 s.input = ""
                 s.caret = 0
+                s.select_anchor = .None
+                s.select_focus = .None
+                s.selecting = false
                 s.busy = true
                 s.status = "thinking"
                 s.scroll = 0
@@ -413,9 +503,49 @@ priv fn tui_worker(prompts: std.sync.Channel<TuiTurn>, inbox: std.sync.Sink<TuiM
     }
 }
 
+priv fn copy_clipboard(text: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.write_out(terminal.clip_seq(text)) ?? ()
+    let cmd = std.sys.command("pbcopy")
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => return }
+    let wrote = try { child.write_all(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        child.abort()
+        return
+    }
+    child.close_stdin()
+    let result = try { child.close()? } catch { std.sys.IoError { .. } => return }
+    let _ = result
+}
+
 /// Sends the pending prompt to the worker when `tui_key` asked for a submit.
-pub fn tui_event(mut s: TuiState, ev: terminal.Event, sink: std.sync.Sink<TuiTurn>) -> tui.Action {
+pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<TuiTurn>) -> tui.Action needs { std.sys.Stdio, std.sys.Process } {
+    match ev {
+        .Paste { span } => {
+            let off = span.off.to_u64()
+            let slen = span.len.to_u64()
+            if off <= rx.len() && slen <= rx.len() - off {
+                let raw = std.text.from_utf8_lossy(rx[off..off + slen])
+                let pasted = tui_paste(mut s, raw)
+                if pasted == KEY_REDRAW { return .Redraw }
+            }
+            return .None
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            let was_selecting = s.selecting
+            let changed = mouse_selection(mut s, kind, button, col, row)
+            if was_selecting && kind == terminal.MOUSE_RELEASE && button == 0 {
+                if selection_text(s) is .Some(text) { copy_clipboard(text) }
+            }
+            if changed { return .Redraw }
+            return .None
+        },
+        _ => (),
+    }
     let code = tui_key(mut s, ev)
+    if code == KEY_COPY {
+        if selection_text(s) is .Some(text) { copy_clipboard(text) }
+        return .Redraw
+    }
     if code == KEY_SUBMIT {
         let prompt = TuiTurn { prompt: s.pending.clone(), model: s.settings.model.clone(), thinking: thinking(s.settings.effort) }
         s.pending = ""
@@ -491,16 +621,187 @@ priv fn starts_turn(rows: Vec<TuiRow>, i: u64) -> bool {
     i == 0 || rows[i].kind == 0 || rows[i - 1].kind == 0 || rows[i].turn != rows[i - 1].turn
 }
 
-priv fn conversation(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64, height: u64) {
+priv fn wrap_width(w: u64) -> u64 {
+    if w > 4 { w - 4 } else { 1 }
+}
+
+priv fn display_lines(s: TuiState, width: u64) -> Vec<DisplayLine> {
     let lines: Vec<DisplayLine> = []
     for i in 0..s.rows.len() {
         if i > 0 && starts_turn(s.rows, i) { lines.push(.Gap) }
         let at: u64 = 0
         while at <= s.rows[i].text.len() {
-            let line = ui.tokens.next_wrapped_line(s.rows[i].text, w - 4, mut at)
+            let line = ui.tokens.next_wrapped_line(s.rows[i].text, width, mut at)
             lines.push(.Body { row: i, start: line.start, end: line.end })
         }
     }
+    lines
+}
+
+pub fn selection_points(s: TuiState) -> Option<(TextPoint, TextPoint)> {
+    let a = match s.select_anchor {
+        .Some(point) => point,
+        .None => return .None,
+    }
+    let b = match s.select_focus {
+        .Some(point) => point,
+        .None => return .None,
+    }
+    if a.row < b.row || (a.row == b.row && a.byte <= b.byte) { return .Some((a, b)) }
+    .Some((b, a))
+}
+
+pub fn selection_text(s: TuiState) -> Option<str> {
+    let pair = selection_points(s) ?? return .None
+    let (lo, hi) = pair
+    if lo.row == hi.row && lo.byte == hi.byte { return .None }
+    let out = ""
+    let r = lo.row
+    while r <= hi.row {
+        if r >= s.rows.len() { break }
+        let text = s.rows[r].text.clone()
+        let bs = if r == lo.row { lo.byte } else { 0 }
+        let be = if r == hi.row { hi.byte } else { text.len() }
+        if bs > text.len() { bs = text.len() }
+        if be > text.len() { be = text.len() }
+        if be < bs { be = bs }
+        while bs < text.len() && !text.is_char_boundary(bs) { bs += 1 }
+        while be > 0 && !text.is_char_boundary(be) { be -= 1 }
+        if be > bs {
+            if out.len() > 0 { out.push("\n") }
+            out.push(text[bs..be])
+        }
+        r += 1
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+priv fn byte_at_col(segment: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < segment.len() && seen < col {
+        let c = std.text.cluster_bounded(segment, at, segment.len())
+        let w = ui.tokens.str_width_range_with(segment, at, c.end, ui.tokens.WidthMethod.Unicode, 0)
+        if seen + w > col { break }
+        seen += w
+        if c.end <= at {
+            at = next_boundary(segment, at)
+        } else {
+            at = c.end
+        }
+    }
+    at
+}
+
+priv fn point_at(s: TuiState, col: u32, row: u32, clamp: bool) -> Option<TextPoint> {
+    if s.setup.is_some() || s.view_w < 5 || s.view_body == 0 { return .None }
+    let lines = display_lines(s, wrap_width(s.view_w))
+    let (first, last) = window(lines.len(), s.scroll, s.view_body)
+    let visible = last - first
+    if visible == 0 { return .None }
+    let r = row.to_u64()
+    if r >= visible {
+        if !clamp { return .None }
+        r = visible - 1
+    }
+    let index = first + r
+    match lines[index] {
+        .Gap => .None,
+        .Body { row: r_index, start, end } => {
+            let segment = s.rows[r_index].text[start..end].clone()
+            let x = if col > 3 { (col - 3).to_u64() } else { 0 }
+            let off = byte_at_col(segment, x)
+            .Some(TextPoint { row: r_index, byte: start + off })
+        },
+    }
+}
+
+priv fn mouse_selection(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32) -> bool {
+    if kind == terminal.MOUSE_SCROLL_UP && s.setup.is_none() {
+        s.scroll += 3
+        return true
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN && s.setup.is_none() {
+        if s.scroll > 3 { s.scroll -= 3 } else { s.scroll = 0 }
+        return true
+    }
+    if s.setup.is_some() { return false }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        match point_at(s, col, row, false) {
+            .Some(point) => {
+                s.select_anchor = .Some(point)
+                s.select_focus = .Some(point)
+                s.selecting = true
+                return true
+            },
+            .None => {
+                let had = s.select_anchor.is_some()
+                s.select_anchor = .None
+                s.select_focus = .None
+                s.selecting = false
+                return had
+            },
+        }
+    }
+    if kind == terminal.MOUSE_DRAG && s.selecting {
+        match point_at(s, col, row, true) {
+            .Some(point) => {
+                s.select_focus = .Some(point)
+                return true
+            },
+            .None => return false,
+        }
+    }
+    if kind == terminal.MOUSE_RELEASE && s.selecting {
+        if button == 0 {
+            match point_at(s, col, row, true) {
+                .Some(point) => s.select_focus = .Some(point),
+                .None => (),
+            }
+        }
+        s.selecting = false
+        return true
+    }
+    false
+}
+
+priv fn draw_body_text(mut v: tui.View<TuiMsg>, r: TuiRow, row: u64, start: u64, end: u64, range: Option<(TextPoint, TextPoint)>, p: Palette, fg: tui.Color, user: bool) {
+    let text = r.text.clone()
+    let bold = user || (r.kind == 3 && start == 0)
+    let italic = r.kind == 2
+    let normal = tui.TextOptions { width: .Fill, foreground: fg, bold: bold, italic: italic }
+    match range {
+        .None => v.text_untrusted(text[start..end], normal),
+        .Some(pair) => {
+            let (lo, hi) = pair
+            if row < lo.row || row > hi.row {
+                v.text_untrusted(text[start..end], normal)
+            } else {
+                let rs = if row == lo.row { lo.byte } else { 0 }
+                let re = if row == hi.row { hi.byte } else { text.len() }
+                let a = if start > rs { start } else { rs }
+                let b = if end < re { end } else { re }
+                if a > end { a = end }
+                if b < start { b = start }
+                if b <= a {
+                    v.text_untrusted(text[start..end], normal)
+                } else {
+                    if a > start {
+                        v.text_untrusted(text[start..a], tui.TextOptions { foreground: fg, bold: bold, italic: italic })
+                    }
+                    v.text_untrusted(text[a..b], tui.TextOptions { foreground: p.bg, background: p.accent, bold: true })
+                    if b < end {
+                        v.text_untrusted(text[b..end], tui.TextOptions { foreground: fg, bold: bold, italic: italic })
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn conversation(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64, height: u64) {
+    let lines = display_lines(s, wrap_width(w))
     let (first, last) = window(lines.len(), s.scroll, height)
     for index in first..last {
         match lines[index] {
@@ -510,10 +811,11 @@ priv fn conversation(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64, h
                 let user = r.kind == 0
                 let ink = if user { p.accent } else { turn_ink(r.turn) }
                 let fg = if user { p.text } else if r.kind == 5 { p.err } else if r.kind == 2 || r.kind == 4 { p.dim } else { ink }
+                let range = selection_points(s)
                 v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.panel, padding: .x(1) }) { mut v =>
                     let lead = if start == 0 && starts_turn(s.rows, row) { if user { "› " } else { "• " } } else { "  " }
                     v.text(lead, tui.TextOptions { foreground: ink, bold: true })
-                    v.text_untrusted(r.text[start..end], tui.TextOptions { width: .Fill, foreground: fg, bold: user || (r.kind == 3 && start == 0), italic: r.kind == 2 })
+                    draw_body_text(mut v, r, row, start, end, range, p, fg, user)
                 }
             }
         }
@@ -543,7 +845,7 @@ priv fn editor(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64) {
     }
 }
 
-pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
+pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
     let p = palette_of(s.style)
     let w = v.width().to_u64()
     let h = v.height().to_u64()
@@ -553,6 +855,8 @@ pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     }
     let setup = s.setup.is_some()
     let body = h - (if setup { 8 } else { 5 })
+    s.view_w = w
+    s.view_body = body
     let rule = ""
     for _i in 0..w { rule.push("─") }
     let border = tui.TextOptions { foreground: if setup { p.bright } else { p.accent } }
@@ -660,9 +964,9 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
         let worker = fork { tui_worker(prompts, inbox_sink, waker, job) }
         let code = tui.run(
             mut rt, mut st, config, wake, inbox,
-            { mut s, mut v => draw_tui(s, mut v) },
+            { mut s, mut v => draw_tui(mut s, mut v) },
             { mut s, move msg => tui_apply(mut s, move msg) },
-            { mut s, ev, _bytes => tui_event(mut s, ev, psink) },
+            { mut s, ev, rx => tui_event(mut s, ev, rx, psink) },
         )
         std.sync.Sink.close(psink)
         std.sync.Sink.release(move psink)
