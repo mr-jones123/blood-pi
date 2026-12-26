@@ -55,18 +55,25 @@ bpi tui --style 2 --provider deepseek
 # restrict tools to an allowlist
 ./bpi run --tools read,grep,find -p "find the retry helper"
 
+# Onboarding: choose a default provider/model (saved to ~/.config/bpi/config.json)
+./bpi setup
+
 # OAuth login (see docs/login.md)
 ./bpi login --provider anthropic
 ./bpi login --provider openai-codex
 ```
 
 `--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
-table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty:
+table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty.
+`bpi setup` stores a default provider and model; `run` and `tui` use them, explicit flags win, and
+Ollama remains the fallback. `--base-url` can point OAuth providers at a local fixture/proxy:
 
 | Provider | Base URL | Default model | Key |
 |---|---|---|---|
 | `ollama` | `http://localhost:11434/v1` | `hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0` | none |
 | `deepseek` | `https://api.deepseek.com` | `deepseek-flash` (also `deepseek-v4-pro`) | `DEEPSEEK_API_KEY` |
+| `anthropic` | `https://api.anthropic.com` | `claude-sonnet-5` | `bpi login --provider anthropic` |
+| `openai-codex` | `https://chatgpt.com/backend-api` | `gpt-6.1-sol` | `bpi login --provider openai-codex` |
 
 Other defaults: `--max-turns 8`, `--root .`, `--tools all`, `--context full`. `--tools` takes
 `all`, `none`, or a comma list (`read,write,edit,bash,grep,find,repl`); allowed tools are the
@@ -154,11 +161,14 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | File | Holds |
 |---|---|
 | `package.blood` | name `blood_pi`, entry `blood_pi.main`, `toolchain: "0.0.21"`, deps `http`, `http.tls`, `regex`, `tui`, `image`, `ffi: Ffi { symbols: ["bpi_*"] }`, grants, `test_deps: verify` |
-| `src/main.blood` | `Command { Run, Benchgrep, Search, Login, Providers, Tui }` CLI, service wiring, `run_with_tools`, `run_once`, `spawn_repl`, `bench_grep`, `search_cmd` |
+| `src/main.blood` | `Command { Run, Benchgrep, Search, Login, Setup, Providers, Tui }` CLI, service wiring, `run_cmd`, `run_oauth_provider`, `run_with_tools`, `run_once`, `setup_cmd`, `spawn_repl`, `bench_grep`, `search_cmd` |
 | `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message` (with `ImagePart` on tool results), `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON (image parts as a follow-up `user` message), layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
-| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`), `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
+| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`, `anthropic`, `openai-codex`), `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
+| `src/anthropic.blood` | Anthropic Messages request JSON, SSE events, layer `Llm.Anthropic` (OAuth Bearer + `anthropic-beta: oauth-2025-04-20`) |
+| `src/codex.blood` | Codex Responses request JSON, SSE events, layer `Llm.Codex` (ChatGPT account header, client version, routing hint) |
+| `src/config.blood` | `BpiConfig`, `load_config`/`save_config`, `effective_choice`, `config_path` |
 | `src/tui_app.blood` | the TUI: `Palette` (three red styles), `TuiState`/`TuiMsg`, `tui_apply`, `tui_key`, `tui_event`, worker that spawns `bpi run`, `draw_tui`, `run_tui` |
 | `src/agent.blood` | the turn loop `run_agent`, `Event` emission, result cap |
 | `src/loop_model.blood` | `pkg/verify` `Model` of the loop protocol (used by its test) |
@@ -167,7 +177,7 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/search_index.blood` | `SearchIndex` warm in-process index: `build`, `search`, `refresh`; `bpi search` |
 | `src/supervisor.blood` | process supervisor: `LineLog`, `RunState`, `supervise`, `drain_ready`, `stop`, `reap` |
 | `src/capi.blood` | `@export` C-ABI functions (`bpi_capi_version`, `bpi_tool_count`, `bpi_trimmed_len`) |
-| `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, token bodies/parsing, token store |
+| `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, loopback callback + state check, paste fallback, token bodies/parsing, 0600 token store, refresh/`ensure_access` |
 | `src/events.blood` | `Event` enum, `event_line` |
 | `src/session.blood` | `load_session`, `save_session` |
 | `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console(repl, context_repl, names, caps)` |
@@ -196,16 +206,31 @@ All 20 hit sets matched `bgrep` exactly, and refresh picks up edits, additions a
 model lists only the allowed tools, and the tool host refuses any other call
 (`tool X is not enabled`); `repl` only runs with `--context repl`.
 
-### OAuth login (`bpi login`)
+### OAuth login and native providers (`bpi login`, `bpi setup`)
 
 `bpi login --provider anthropic` (Claude Pro/Max) or `--provider openai-codex` (ChatGPT) runs the
 browser OAuth code flow copied from oh-my-pi's provider rules: PKCE S256 (`std.crypto.sha256` +
-base64url), a PKCE state, the provider's authorize URL, then you paste the redirected URL or the
-bare code. The token request is JSON for Anthropic and form-encoded for Codex; the response is
-parsed (access/refresh/expires, Anthropic `account`, Codex `id_token` JWT claims) and saved as
-`$HOME/.config/bpi/auth/<provider>.json`. Tests cover the RFC 7636 PKCE vector, URL building,
-form/JSON bodies and response parsing. The browser callback server and refresh flow are not wired
-yet (paste fallback only).
+base64url), a random state, the provider's authorize URL, and a loopback listener bound before
+the browser opens (`localhost:54545/callback` for Anthropic, `localhost:1455/auth/callback` for
+Codex). The callback path and state are matched exactly; missing or mismatched state returns 400
+and the login keeps waiting. If the listener cannot bind or the browser redirect does not arrive
+within three minutes, you can paste the full redirect URL (state still required). The token
+request is JSON for Anthropic and form-encoded for Codex; the response is parsed
+(access/refresh/expires, Anthropic `account`, Codex `id_token` JWT claims) and saved as
+`$HOME/.config/bpi/auth/<provider>.json` with mode 0600.
+
+`ensure_access` refreshes tokens within five minutes of expiry (Anthropic JSON refresh to
+`platform.claude.com` with the Claude Code scope set; Codex form refresh with
+`refresh_reason=proactive_expiry`), preserving fields the refresh response omits and falling
+back to the stored access token when refresh fails. `bpi run --provider anthropic|openai-codex`
+and `bpi tui` call the native `Llm.Anthropic` / `Llm.Codex` layers with those tokens. `bpi setup`
+picks a default provider and model, offers login when that provider needs it, and writes
+`~/.config/bpi/config.json`; `run`/`tui` honor saved defaults while explicit flags win.
+
+Local fixtures verify request serialization, SSE parsing, tool calls, error paths, setup config,
+and authenticated `run` requests for both adapters against a local HTTP endpoint. Live
+verification is separate: see `docs/login.md` for what has and has not been checked with real
+accounts.
 
 ### Model capabilities
 
@@ -260,11 +285,15 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   `Portable + Shareable`. `bash` enforces its own `timeout_ms`; the cancel token is wired into
   `Transport.Live` but nothing cancels it yet.
 - **https** is exercised against `https://api.deepseek.com` through `http.tls.Live` (streaming,
-  tool calls, reasoning deltas). Blood's TLS is pre-alpha and unaudited; nothing else over TLS
-  was tested. Only two providers exist: `ollama` and `deepseek`; no Anthropic Messages adapter.
-- **OAuth login (`bpi login`)** stores tokens for `anthropic` and `openai-codex` (paste-the-redirect
-  flow, PKCE S256), but no callback server, refresh, device-code or `agy` delegation, and `run`
-  does not use the stored tokens yet — see `docs/login.md`.
+  tool calls, reasoning deltas). Blood's TLS is pre-alpha and unaudited; live Anthropic inference
+  has not been completed from this checkout, and a live Codex request authenticated but hit the
+  account's usage limit (`429 usage_limit_reached`). Native adapters are covered by local
+  fixtures — see `docs/login.md`.
+- **OAuth login (`bpi login`)** supports Anthropic and Codex browser flows with a loopback
+  callback, exact state validation, paste fallback, refresh, and stored-credential inference.
+  Device-code flow and Antigravity (`agy`) delegation are still missing, and a full interactive
+  browser login has not been completed with a real account in this environment. Credential
+  directory permissions are the process umask; the token file itself is chmod 0600.
 - **Images**: `read` attaches one image per call resized via `pkg/image` by `caps_of`; only
   `deepseek-flash` has a known row (the `images` flag is not yet used to warn on text-only models).
 - **Search index**: `bpi search` exists and is 6.7x faster than spawning `bgrep`, but the agent's
@@ -275,8 +304,8 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
   has crossed the 2000-byte threshold yet. `llm()` sub-calls get no tools and no further repl.
 - **Not checked:** Windows, WASM, a head-to-head against pi on the same model, multi-GB trees,
   cold page caches.
-- The default provider is ollama with a local 1.7B GGUF; nothing picks a provider or model for
-  you, and `reasoning` deltas are streamed but never stored in the transcript or session.
+- The default provider is ollama with a local 1.7B GGUF when no `bpi setup` config exists;
+  `reasoning` deltas are streamed but never stored in the transcript or session.
 
 ## Research notes
 

@@ -1,0 +1,92 @@
+namespace blood_pi
+
+priv fn sample_req() -> ChatRequest {
+    ChatRequest {
+        messages: [
+            Message.System { text: "sys" },
+            Message.User { text: "hi" },
+            Message.Assistant { message: AssistantMessage {
+                text: "thinking",
+                tool_calls: [ToolCall { id: "t1", name: "read", args: r#"{"path":"a.txt"}"# }],
+            } },
+            Message.ToolResult { call_id: "t1", name: "read", text: "file body" },
+        ],
+        tools: [ToolSpec { name: "read", description: "Read a file", parameters: r#"{"type":"object"}"# }],
+    }
+}
+
+test "anthropic request maps system, messages, tool_use, tool_result and tools" {
+    let cfg = AnthropicConfig { base_url: "https://api.anthropic.com", access: "tok", model: "claude-sonnet-5" }
+    let body = anthropic_request_json(cfg, sample_req())
+    assert body.contains(r#""model":"claude-sonnet-5""#)
+    assert body.contains(r#""stream":true"#)
+    assert body.contains(r#""system":"sys""#)
+    assert body.contains(r#""role":"user","content":[{"type":"text","text":"hi"}]"#)
+    assert body.contains(r#""type":"tool_use","id":"t1","name":"read","input":{"path":"a.txt"}"#)
+    assert body.contains(r#""type":"tool_result","tool_use_id":"t1","content":"file body""#)
+    assert body.contains(r#""input_schema":{"type":"object"}"#)
+    assert body.contains(r#""max_tokens":4096"#)
+}
+
+test "anthropic SSE events become text, tool-call and done deltas" {
+    let a = Assembler.new()
+    let st = anth_stream_new()
+    assert on_anthropic_event(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"read","input":{}}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a.txt\"}"}}"#, mut st, mut a, { _d => true })
+    assert on_anthropic_event(r#"{"type":"message_stop"}"#, mut st, mut a, { _d => true })
+    let out = a.finish()
+    assert out.text == "Hello"
+    assert out.tool_calls.len() == 1
+    assert out.tool_calls[0].id == "tu1" && out.tool_calls[0].name == "read"
+    assert out.tool_calls[0].args == r#"{"path":"a.txt"}"#
+}
+
+test "anthropic replay turns a stream into text and tool calls" {
+    let sse = ""
+    sse.push("data: ")
+    sse.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"read","input":{}}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"message_stop"}"#)
+    sse.push("\n\n")
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Anthropic(AnthropicConfig { base_url: "http://localhost", access: "tok", model: "claude-sonnet-5" }) } {
+        let m = Llm.complete(req, { _d => true })?
+        assert m.text == "Hi"
+        assert m.tool_calls.len() == 1
+        assert m.tool_calls[0].id == "tu1" && m.tool_calls[0].name == "read"
+        assert m.tool_calls[0].args == r#"{"path":"a.txt"}"#
+    }
+}
+
+test "anthropic stream error and non-2xx fail clearly" {
+    let sse = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"try later\"}}\n\n"
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Anthropic(AnthropicConfig { base_url: "http://localhost", access: "tok", model: "claude-sonnet-5" }) } {
+        let got = try {
+            let _ok = Llm.complete(req.clone(), { _d => true })?
+            LlmError.Api { detail: "unexpected success" }
+        } catch { e => e }
+        assert got == LlmError.Api { detail: "try later" }
+    }
+    provide { Transport.Refuse(401, "expired"), Llm.Anthropic(AnthropicConfig { base_url: "http://localhost", access: "tok", model: "claude-sonnet-5" }) } {
+        let got = try {
+            let _ok = Llm.complete(req.clone(), { _d => true })?
+            LlmError.Api { detail: "unexpected success" }
+        } catch { e => e }
+        assert got == LlmError.Status { code: 401, body: "expired" }
+    }
+}

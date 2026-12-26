@@ -1,0 +1,81 @@
+namespace blood_pi
+
+priv fn codex_test_request() -> ChatRequest {
+    ChatRequest {
+        messages: [
+            Message.System { text: "sys one" },
+            Message.System { text: "sys two" },
+            Message.User { text: "hi" },
+            Message.Assistant { message: AssistantMessage {
+                text: "calling",
+                tool_calls: [ToolCall { id: "c1", name: "read", args: "{\"path\":\"a.txt\"}" }],
+            } },
+            Message.ToolResult { call_id: "c1", name: "read", text: "file body" },
+        ],
+        tools: [ToolSpec { name: "read", description: "Read a file", parameters: "{\"type\":\"object\"}" }],
+    }
+}
+
+test "codex request maps instructions, input items and tools" {
+    let cfg = CodexConfig { base_url: "https://chatgpt.com/backend-api", access: "tok", account_id: "acct", model: "gpt-6.1-sol" }
+    let body = codex_request_json(cfg, codex_test_request())
+    assert body.contains(r#""model":"gpt-6.1-sol""#)
+    assert body.contains(r#""instructions":"sys one\n\nsys two""#)
+    assert body.contains(r#""stream":true"#)
+    assert body.contains(r#""store":false"#)
+    assert body.contains(r#""type":"input_text","text":"hi""#)
+    assert body.contains(r#""type":"output_text","text":"calling""#)
+    assert body.contains(r#""type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.txt\"}""#)
+    assert body.contains(r#""type":"function_call_output","call_id":"c1","output":"file body""#)
+    assert body.contains(r#""type":"function","name":"read","description":"Read a file","parameters":{"type":"object"}"#)
+}
+
+priv fn codex_sse(parts: Vec<str>) -> str {
+    let out = ""
+    for p in parts { out.push("data: ${p}\n\n") }
+    out
+}
+
+test "codex stream events assemble text, reasoning and tool calls" {
+    let sse = codex_sse([
+        r#"{"type":"response.reasoning_summary_text.delta","delta":"why"}"#,
+        r#"{"type":"response.output_text.delta","delta":"Hi"}"#,
+        r#"{"type":"response.output_text.delta","delta":" there"}"#,
+        r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_1","call_id":"call_1","name":"read","arguments":""}}"#,
+        r#"{"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"{\"path\":"}"#,
+        r#"{"type":"response.function_call_arguments.delta","item_id":"item_1","delta":"\"a.txt\"}"}"#,
+        r#"{"type":"response.completed"}"#,
+    ])
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Codex(CodexConfig { base_url: "http://localhost", access: "tok", account_id: "acct", model: "gpt-6.1-sol" }) } {
+        let m = Llm.complete(req, { _d => true })?
+        assert m.text == "Hi there"
+        assert m.tool_calls.len() == 1
+        assert m.tool_calls[0].id == "call_1"
+        assert m.tool_calls[0].name == "read"
+        assert m.tool_calls[0].args == "{\"path\":\"a.txt\"}"
+    }
+}
+
+test "codex stream failure surfaces the error message" {
+    let sse = codex_sse([r#"{"type":"response.failed","response":{"error":{"message":"quota gone"}}}"#])
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Codex(CodexConfig { base_url: "http://localhost", access: "tok", account_id: "acct", model: "gpt-6.1-sol" }) } {
+        let got = try {
+            let _ok = Llm.complete(req, { _d => true })?
+            LlmError.Api { detail: "unexpected success" }
+        } catch { e => e }
+        assert got == LlmError.Api { detail: "quota gone" }
+    }
+}
+
+test "codex non-2xx response fails with Status" {
+    let req = ChatRequest { messages: [], tools: [] }
+    provide { Transport.Refuse(401, "no token"), Llm.Codex(CodexConfig { base_url: "http://localhost", access: "tok", account_id: "acct", model: "gpt-6.1-sol" }) } {
+        let got = try {
+            let _ok = Llm.complete(req, { _d => true })?
+            LlmError.Api { detail: "unexpected success" }
+        } catch { e => e }
+        assert got == LlmError.Status { code: 401, body: "no token" }
+    }
+}

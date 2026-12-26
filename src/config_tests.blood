@@ -1,0 +1,32 @@
+namespace blood_pi
+
+test "config text decodes saved defaults and degrades on bad input" {
+    let cfg = config_from_text(r#"{"provider":"deepseek","model":"deepseek-flash"}"#)
+    assert cfg.provider == "deepseek" && cfg.model == "deepseek-flash"
+    let empty = config_from_text("  ")
+    assert empty.provider == "" && empty.model == ""
+    let bad = config_from_text("{not json")
+    assert bad.provider == "" && bad.model == ""
+}
+
+test "config defaults fill an unset provider" {
+    assert BpiConfig {} == BpiConfig { provider: "", model: "" }
+}
+
+test "setup defaults yield to flags and keep ollama as fallback" {
+    let cfg = BpiConfig { provider: "deepseek", model: "deepseek-v4-pro" }
+    let (p1, m1) = effective_choice(cfg, "", "")
+    assert p1 == "deepseek" && m1 == "deepseek-v4-pro"
+    let (p2, m2) = effective_choice(cfg, "anthropic", "")
+    assert p2 == "anthropic" && m2 == ""
+    let (p3, m3) = effective_choice(cfg, "anthropic", "claude-opus-5")
+    assert p3 == "anthropic" && m3 == "claude-opus-5"
+    let (p4, m4) = effective_choice(cfg, "", "deepseek-flash")
+    assert p4 == "deepseek" && m4 == "deepseek-flash"
+    let (p5, m5) = effective_choice(BpiConfig {}, "", "")
+    assert p5 == "ollama" && m5 == ""
+    let (p6, m6) = effective_choice(BpiConfig {}, "claude", "")
+    assert p6 == "anthropic" && m6 == ""
+    let (p7, m7) = effective_choice(BpiConfig {}, "codex", "")
+    assert p7 == "openai-codex" && m7 == ""
+}

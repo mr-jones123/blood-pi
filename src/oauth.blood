@@ -8,10 +8,12 @@ pub struct OAuthProvider {
     client_id: str
     authorize_url: str
     token_url: str
+    refresh_url: str
     scopes: Vec<str>
     extra_query: str
     redirect_uri: str
     json_body: bool
+    callback_port: u16
 }
 
 pub fn oauth_provider(id: str) -> Option<OAuthProvider> {
@@ -21,10 +23,12 @@ pub fn oauth_provider(id: str) -> Option<OAuthProvider> {
             client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
             authorize_url: "https://claude.ai/oauth/authorize",
             token_url: "https://api.anthropic.com/v1/oauth/token",
+            refresh_url: "https://platform.claude.com/v1/oauth/token",
             scopes: ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"],
             extra_query: "code=true",
             redirect_uri: "http://localhost:54545/callback",
             json_body: true,
+            callback_port: 54545,
         })
     }
     if id == "openai-codex" || id == "codex" {
@@ -33,10 +37,12 @@ pub fn oauth_provider(id: str) -> Option<OAuthProvider> {
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
             authorize_url: "https://auth.openai.com/oauth/authorize",
             token_url: "https://auth.openai.com/oauth/token",
+            refresh_url: "https://auth.openai.com/oauth/token",
             scopes: ["openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"],
             extra_query: "id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bpi",
             redirect_uri: "http://localhost:1455/auth/callback",
             json_body: false,
+            callback_port: 1455,
         })
     }
     .None
@@ -73,17 +79,76 @@ pub fn authorize_url(p: OAuthProvider, state: str, challenge: str) -> str {
     "${p.authorize_url}?response_type=code&client_id=${url_encode(p.client_id)}&redirect_uri=${url_encode(p.redirect_uri)}&scope=${url_encode(scope)}&state=${url_encode(state)}&code_challenge=${url_encode(challenge)}&code_challenge_method=S256&${p.extra_query}"
 }
 
-/// The `code` from a pasted redirect URL, or the trimmed input when a bare code was pasted.
-pub fn extract_code(input: str) -> Option<str> {
-    let s = input.trim()
-    if s.len() == 0 { return .None }
-    let start = try { s.find("code=")? } catch {
-        std.NotFound { .. } => return .Some(s.clone()),
+/// Accepts a callback target or full redirect URL matching the expected location and state.
+pub fn callback_code(input: str, path: str, expected_state: str) -> Option<str> {
+    if expected_state.is_empty() { return .None }
+    let target = input.trim()
+    let query_at = target.find("?") ?? return .None
+    if target[0..query_at] != path { return .None }
+    let query = target[query_at + 1..target.len()].clone()
+    let code = ""
+    let state = ""
+    for part in query.split("&") {
+        let sep = part.find("=") ?? continue
+        let key = part[0..sep]
+        let value = part[sep + 1..part.len()].clone()
+        if key == "code" {
+            if !code.is_empty() || value.is_empty() { return .None }
+            try { std.enc.push_percent_decode_form(mut code, value)? } catch { std.Malformed { .. } => return .None }
+        }
+        if key == "state" {
+            if !state.is_empty() || value.is_empty() { return .None }
+            try { std.enc.push_percent_decode_form(mut state, value)? } catch { std.Malformed { .. } => return .None }
+        }
     }
-    let rest = s[start + 5..s.len()]
-    let end = try { rest.find("&")? } catch { std.NotFound { .. } => rest.len() }
-    if end == 0 { return .None }
-    .Some(rest[0..end].clone())
+    if code.is_empty() || state != expected_state { return .None }
+    .Some(code)
+}
+
+/// Binds to IPv4 loopback before the browser opens.
+priv fn callback_listener(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = try { http.listen(port)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(fd)
+}
+
+priv fn read_callback(move conn: std.os.Fd, path: str, state: str, deadline: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = try { http.Socket.from_fd(move conn)? } catch { std.sys.IoError { .. } => return .None }
+    defer http.Socket.close(move socket)
+    let until = std.num.min(deadline, std.sys.Clock.now() + 2_000_000_000)
+    let line = try { socket.read_line_str(8192, until)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.io.TooLong { .. } => return .None,
+        std.Malformed { .. } => return .None,
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return .None,
+    }
+    let request = line ?? return .None
+    let parts = request.split(" ")
+    let code: Option<str> = if parts.len() == 3 && parts[0] == "GET" { callback_code(parts[1], path, state) } else { .None }
+    let status = if code.is_some() { "200 OK" } else { "400 Bad Request" }
+    let body = if code.is_some() { "Callback accepted. Return to the terminal to finish login." } else { "Invalid login callback." }
+    let response = "HTTP/1.1 ${status}\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _sent = try { socket.write_all(std.bytes.of_str(response), until)?; true } catch {
+        std.sys.IoError { .. } => false,
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+    }
+    code
+}
+
+priv fn await_callback(move listener: std.os.Fd, path: str, state: str, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move listener)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let conn: Option<std.os.Fd> = try { .Some(std.os.accept_nonblocking(listener)?) } catch { std.os.Errno { .. } => .None }
+        match conn {
+            .None => std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 }),
+            .Some(fd) => {
+                if read_callback(move fd, path, state, deadline) is .Some(code) { return .Some(code) }
+            },
+        }
+    }
+    .None
 }
 
 @derive(std.Json)
@@ -94,6 +159,27 @@ priv struct AnthropicTokenBody {
     code_verifier: str
     redirect_uri: str
     state: str
+}
+
+@derive(std.Json)
+priv struct AnthropicRefreshBody {
+    grant_type: str
+    refresh_token: str
+    client_id: str
+    scope: str
+}
+
+/// Token-endpoint body for a refresh grant (JSON + scope list for Anthropic, form for Codex).
+pub fn refresh_body(p: OAuthProvider, refresh: str) -> str {
+    if p.json_body {
+        return std.json.encode(AnthropicRefreshBody {
+            grant_type: "refresh_token",
+            refresh_token: refresh.clone(),
+            client_id: p.client_id.clone(),
+            scope: "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins",
+        })
+    }
+    "grant_type=refresh_token&refresh_token=${url_encode(refresh)}&client_id=${url_encode(p.client_id)}&refresh_reason=proactive_expiry"
 }
 
 pub fn token_body(p: OAuthProvider, code: str, verifier: str, state: str) -> str {
@@ -119,6 +205,7 @@ pub struct OAuthTokens {
     expires_in: u64
     account_id: str = ""
     email: str = ""
+    obtained_at: u64 = 0
 }
 
 priv fn parse_tokens_inner(p: OAuthProvider, body: str) -> Option<OAuthTokens> fails { std.json.Bad } {
@@ -173,13 +260,19 @@ pub fn auth_dir() -> str needs { std.sys.Env } {
     std.path.join(home, ".config/bpi/auth")
 }
 
-pub fn save_tokens(tokens: OAuthTokens) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn save_tokens(mut tokens: OAuthTokens) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let now_ns = std.sys.Clock.wall().ns
+    if now_ns > 0 { tokens.obtained_at = (now_ns / 1_000_000_000).to_u64() }
     let dir = auth_dir()
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
     let path = std.path.join(dir, "${tokens.provider}.json")
     let body = std.json.encode(tokens)
     try { std.sys.Fs.write_atomic(path, std.bytes.of_str(body))? } catch { std.sys.IoError { .. } => return false }
-    true
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return false }
+    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let locked = try { std.os.fchmod(raw, 0o600)?; true } catch { std.os.Errno { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    locked
 }
 
 pub fn load_tokens(provider: str) -> Option<OAuthTokens> needs { std.sys.Fs, std.sys.Env } {
@@ -192,8 +285,81 @@ pub fn load_tokens(provider: str) -> Option<OAuthTokens> needs { std.sys.Fs, std
     out
 }
 
-/// `bpi login`: browser authorization with PKCE; paste the redirected URL (or a bare code) when prompted.
-pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, http.Client } {
+priv fn post_token(p: OAuthProvider, url: str, body: str) -> Option<str> needs { http.Client } {
+    let ctype = if p.json_body { "application/json" } else { "application/x-www-form-urlencoded" }
+    let req = try { http.ClientRequest.with_header(http.ClientRequest.post(url), "content-type", ctype)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let req = http.ClientRequest.with_text_body(req, body)
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if resp.status < 200 || resp.status > 299 { return .None }
+    let text = try { http.ClientResponse.text(resp)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Whether stored credentials are usable now: unknown expiry counts as fresh, while tokens
+/// with no recorded acquisition time (older stores) refresh on first use.
+pub fn tokens_fresh(tokens: OAuthTokens, now: u64) -> bool {
+    if tokens.expires_in == 0 { return true }
+    if tokens.obtained_at == 0 { return false }
+    tokens.obtained_at + tokens.expires_in > now + 300
+}
+
+/// The provider's usable access token: loads the stored credentials and refreshes them through
+/// the provider's refresh grant when they are expired or within 300 s of expiring.
+pub fn ensure_access(provider_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, http.Client } {
+    let tokens = load_tokens(provider_id) ?? return .None
+    let p = match oauth_provider(provider_id) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let now: u64 = if now_ns > 0 { (now_ns / 1_000_000_000).to_u64() } else { 0 }
+    if tokens_fresh(tokens, now) { return .Some(tokens.access.clone()) }
+    let body = refresh_body(p, tokens.refresh)
+    let text = match post_token(p, p.refresh_url, body) {
+        .Some(t) => t,
+        .None => return .Some(tokens.access.clone()),
+    }
+    match parse_tokens(p, text) {
+        .Some(fresh) => {
+            let merged = OAuthTokens {
+                provider: p.id.clone(),
+                access: fresh.access.clone(),
+                refresh: if fresh.refresh.len() > 0 { fresh.refresh.clone() } else { tokens.refresh.clone() },
+                expires_in: fresh.expires_in,
+                account_id: if fresh.account_id.len() > 0 { fresh.account_id.clone() } else { tokens.account_id.clone() },
+                email: if fresh.email.len() > 0 { fresh.email.clone() } else { tokens.email.clone() },
+                obtained_at: 0,
+            }
+            let _saved = save_tokens(mut merged)
+            .Some(fresh.access.clone())
+        },
+        .None => .Some(tokens.access.clone()),
+    }
+}
+
+priv fn prompt_paste(redirect_uri: str, state: str) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("Paste the full redirected URL: ") ?? ()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        if std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n') < buf.len() { break }
+    }
+    let input = buf.to_str() ?? ""
+    callback_code(input, redirect_uri, state)
+}
+
+/// `bpi login`: browser authorization with PKCE, loopback callback on the provider's port, with
+/// paste-the-redirect fallback when the browser cannot reach us.
+pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client } {
     let p = match oauth_provider(provider_id) {
         .Some(p) => p,
         .None => {
@@ -217,6 +383,7 @@ pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let state = std.enc.base64_str(state_rnd, std.enc.Base64.UrlNoPad)
     let challenge = pkce_challenge(verifier)
     let url = authorize_url(p, state, challenge)
+    let listener = callback_listener(p.callback_port)
     std.sys.Stdio.write_out("Open this URL in your browser:\n${url}\n\n") ?? ()
     let cmd = std.sys.command("open")
     std.sys.arg(mut cmd, url)
@@ -224,23 +391,18 @@ pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
         std.sys.Nonzero { output } => output,
     }
-    std.sys.Stdio.write_out("Paste the redirected URL or the code: ") ?? ()
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
-            std.sys.IoError { .. } => 0,
-        }
-        if n == 0 { break }
-        if std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n') < buf.len() { break }
-    }
-    let input = buf.to_str() ?? ""
-    let code = match extract_code(input) {
-        .Some(c) => c,
-        .None => {
-            std.sys.Stdio.eprintln("bpi: no authorization code in the input")
-            return 1
+    let path = if p.json_body { "/callback" } else { "/auth/callback" }
+    let from_browser: Option<str> = match listener {
+        .Some(l) => {
+            std.sys.Stdio.write_out("Waiting for the browser redirect on http://localhost:${p.callback_port} ...\n") ?? ()
+            await_callback(move l, path, state, 180_000)
         },
+        .None => .None,
     }
+    let code = from_browser ?? (prompt_paste(p.redirect_uri, state) ?? {
+        std.sys.Stdio.eprintln("bpi: expected a redirect URL with a code and matching state")
+        return 1
+    })
     let body = token_body(p, code, verifier, state)
     let ctype = if p.json_body { "application/json" } else { "application/x-www-form-urlencoded" }
     let req = try { http.ClientRequest.with_header(http.ClientRequest.post(p.token_url), "content-type", ctype)? } catch {
@@ -269,7 +431,7 @@ pub fn oauth_login(provider_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     }
     match parse_tokens(p, text) {
         .Some(tokens) => {
-            if save_tokens(tokens) {
+            if save_tokens(mut tokens) {
                 let who = if tokens.email.len() > 0 { " as ${tokens.email}" } else { "" }
                 std.sys.Stdio.write_out("Logged in to ${tokens.provider}${who}. Saved ${std.path.join(auth_dir(), "${tokens.provider}.json")}\n") ?? ()
                 return 0

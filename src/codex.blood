@@ -1,0 +1,226 @@
+namespace blood_pi
+
+/// OpenAI Codex (ChatGPT OAuth) config: the ChatGPT backend Responses API.
+pub struct CodexConfig {
+    base_url: str
+    access: str
+    account_id: str
+    model: str
+}
+
+@derive(std.Json)
+priv struct CxInText {
+    @std.Json(rename: "type")
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct CxOutText {
+    @std.Json(rename: "type")
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct CxMessage {
+    @std.Json(rename: "type")
+    kind: str
+    role: str
+    @std.Json(raw)
+    content: str
+}
+
+@derive(std.Json)
+priv struct CxFunctionCall {
+    @std.Json(rename: "type")
+    kind: str
+    call_id: str
+    name: str
+    arguments: str
+}
+
+@derive(std.Json)
+priv struct CxFunctionOutput {
+    @std.Json(rename: "type")
+    kind: str
+    call_id: str
+    output: str
+}
+
+@derive(std.Json)
+priv struct CxTool {
+    @std.Json(rename: "type")
+    kind: str
+    name: str
+    description: str
+    @std.Json(raw)
+    parameters: str
+}
+
+@derive(std.Json)
+priv struct CxRequest {
+    model: str
+    instructions: str
+    @std.Json(raw)
+    input: str
+    @std.Json(raw)
+    tools: str
+    stream: bool
+    store: bool
+}
+
+/// The JSON body of `POST <base_url>/codex/responses`.
+pub fn codex_request_json(config: CodexConfig, req: ChatRequest) -> str {
+    let instructions = ""
+    let items: Vec<str> = []
+    for m in req.messages {
+        match m {
+            .System { text } => {
+                if instructions.len() > 0 { instructions.push("\n\n") }
+                instructions.push(text)
+            },
+            .User { text } => {
+                let content = "[${std.json.encode(CxInText { kind: "input_text", text: text.clone() })}]"
+                items.push(std.json.encode(CxMessage { kind: "message", role: "user", content }))
+            },
+            .Assistant { message } => {
+                if message.text.len() > 0 {
+                    let content = "[${std.json.encode(CxOutText { kind: "output_text", text: message.text.clone() })}]"
+                    items.push(std.json.encode(CxMessage { kind: "message", role: "assistant", content }))
+                }
+                for tc in message.tool_calls {
+                    items.push(std.json.encode(CxFunctionCall { kind: "function_call", call_id: tc.id.clone(), name: tc.name.clone(), arguments: tc.args.clone() }))
+                }
+            },
+            .ToolResult { call_id, text, .. } => {
+                items.push(std.json.encode(CxFunctionOutput { kind: "function_call_output", call_id: call_id.clone(), output: text.clone() }))
+            },
+        }
+    }
+    let tools: Vec<str> = []
+    for t in req.tools {
+        tools.push(std.json.encode(CxTool { kind: "function", name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() }))
+    }
+    let wire = CxRequest {
+        model: config.model.clone(),
+        instructions,
+        input: "[${std.text.join(items, ",")}]",
+        tools: "[${std.text.join(tools, ",")}]",
+        stream: true,
+        store: false,
+    }
+    std.json.encode(wire)
+}
+
+pub struct CxStream {
+    item_ids: Vec<str>
+    next_tool: u64
+}
+
+pub fn cx_stream_new() -> CxStream {
+    CxStream { item_ids: [], next_tool: 0 }
+}
+
+priv enum CxEv {
+    Text { delta: str }
+    Thinking { delta: str }
+    Item { item_id: str, call_id: str, name: str }
+    Args { item_id: str, delta: str }
+    Done
+    Err { message: str }
+    Other
+}
+
+priv fn parse_codex_event(data: str) -> CxEv fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(data))
+    let kind = c.field("type")?.as_str()?
+    if kind == "response.output_text.delta" { return CxEv.Text { delta: c.field("delta")?.as_str()? } }
+    if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        return CxEv.Thinking { delta: c.field("delta")?.as_str()? }
+    }
+    if kind == "response.output_item.added" {
+        let item = c.field("item")?
+        if item.get_field("type")? is .Some(t) {
+            if t.as_str()? == "function_call" {
+                return CxEv.Item { item_id: item.field("id")?.as_str()?, call_id: item.field("call_id")?.as_str()?, name: item.field("name")?.as_str()? }
+            }
+        }
+    }
+    if kind == "response.function_call_arguments.delta" {
+        return CxEv.Args { item_id: c.field("item_id")?.as_str()?, delta: c.field("delta")?.as_str()? }
+    }
+    if kind == "response.completed" { return CxEv.Done }
+    if kind == "response.failed" || kind == "error" {
+        let detail = "codex request failed"
+        if c.get_field("response")? is .Some(r) {
+            if r.get_field("error")? is .Some(err) {
+                if err.get_field("message")? is .Some(m) { detail = m.as_str()? }
+            }
+        }
+        if kind == "error" {
+            if c.get_field("message")? is .Some(m) { detail = m.as_str()? }
+        }
+        return CxEv.Err { message: detail }
+    }
+    CxEv.Other
+}
+
+priv fn cx_emit(move d: Delta, mut a: Assembler, on_delta: |Delta| -> bool) -> bool {
+    let go = on_delta(d)
+    a.push(move d)
+    go
+}
+
+pub fn on_codex_event(data: str, mut st: CxStream, mut a: Assembler, on_delta: |Delta| -> bool) -> bool {
+    let ev = try { parse_codex_event(data)? } catch { std.json.Bad { .. } => CxEv.Other }
+    match ev {
+        .Text { delta } => cx_emit(Delta.Text(delta), mut a, on_delta),
+        .Thinking { delta } => cx_emit(Delta.Reasoning(delta), mut a, on_delta),
+        .Item { item_id, call_id, name } => {
+            let ti = st.next_tool
+            st.next_tool += 1
+            st.item_ids.push(item_id)
+            cx_emit(Delta.ToolStart { index: ti, id: call_id, name }, mut a, on_delta)
+        },
+        .Args { item_id, delta } => {
+            let ti: u64 = 0
+            let i: u64 = 0
+            while i < st.item_ids.len() {
+                if st.item_ids[i] == item_id { break }
+                ti += 1
+                i += 1
+            }
+            cx_emit(Delta.ToolArgs { index: ti, args: delta }, mut a, on_delta)
+        },
+        .Done => cx_emit(Delta.Done, mut a, on_delta),
+        .Err { message } => cx_emit(Delta.Error(message), mut a, on_delta),
+        .Other => true,
+    }
+}
+
+/// The live Codex provider: ChatGPT backend Responses API over SSE with a stored OAuth token.
+pub layer Llm.Codex(config: CodexConfig): Llm needs { Transport } {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError } {
+        let body = codex_request_json(config, req)
+        let account = if config.account_id.len() > 0 { "chatgpt-account-id: ${config.account_id}\n" } else { "" }
+        let headers = "${account}originator: bpi\nversion: 0.172.0\nx-codex-routing-hint: model=${config.model}"
+        let a = Assembler.new()
+        let st = cx_stream_new()
+        let outcome = try {
+            Transport.post_sse(
+                SseRequest { url: "${config.base_url}/codex/responses", bearer: config.access.clone(), body, headers },
+                { data => on_codex_event(data, mut st, mut a, on_delta) },
+            )?
+        } catch {
+            TransportError { detail } => fail LlmError.Transport { detail },
+        }
+        if outcome.status < 200 || outcome.status > 299 {
+            fail LlmError.Status { code: outcome.status, body: outcome.body }
+        }
+        if Assembler.api_error(a) is .Some(detail) {
+            fail LlmError.Api { detail }
+        }
+        a.finish()
+    }
+}

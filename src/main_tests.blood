@@ -12,6 +12,7 @@ test "the run subcommand parses its flags" {
         .Benchgrep(_) => assert false,
         .Search(_) => assert false,
         .Login(_) => assert false,
+        .Setup => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -27,6 +28,7 @@ test "the benchgrep subcommand parses its flags" {
         .Run(_) => assert false,
         .Search(_) => assert false,
         .Login(_) => assert false,
+        .Setup => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -53,6 +55,7 @@ test "a bare invocation is a usage error, and run defaults are what run gets" {
         .Benchgrep(_) => assert false,
         .Search(_) => assert false,
         .Login(_) => assert false,
+        .Setup => assert false,
         .Providers => assert false,
         .Tui(_) => assert false,
     }
@@ -72,11 +75,18 @@ test "the providers subcommand parses and lists deepseek" {
     let c = cli.parse<Command>(["providers"])?
     assert c is .Providers
     let lines = provider_lines()
-    assert lines.len() == 2
+    assert lines.len() == 4
     assert lines[0].starts_with("ollama  ")
     assert lines[1].contains("deepseek-flash")
     assert lines[1].contains("https://api.deepseek.com")
     assert lines[1].contains("key=DEEPSEEK_API_KEY")
+    assert lines[2].starts_with("anthropic  claude-sonnet-5  https://api.anthropic.com")
+    assert lines[3].starts_with("openai-codex  gpt-6.1-sol  https://chatgpt.com/backend-api")
+}
+
+test "the setup subcommand parses" {
+    let c = cli.parse<Command>(["setup"])?
+    assert c is .Setup
 }
 
 test "the provider flag is part of run" {

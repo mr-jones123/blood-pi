@@ -1,0 +1,258 @@
+namespace blood_pi
+
+/// Anthropic Messages API config (Claude Pro/Max OAuth or API key).
+pub struct AnthropicConfig {
+    base_url: str
+    access: str
+    model: str
+    max_tokens: u64 = 4096
+}
+
+@derive(std.Json)
+priv struct AnthText {
+    @std.Json(rename: "type")
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct AnthToolUse {
+    @std.Json(rename: "type")
+    kind: str
+    id: str
+    name: str
+    @std.Json(raw)
+    input: str
+}
+
+@derive(std.Json)
+priv struct AnthToolResult {
+    @std.Json(rename: "type")
+    kind: str
+    tool_use_id: str
+    @std.Json(raw)
+    content: str
+}
+
+@derive(std.Json)
+priv struct AnthSource {
+    @std.Json(rename: "type")
+    kind: str
+    media_type: str
+    data: str
+}
+
+@derive(std.Json)
+priv struct AnthImage {
+    @std.Json(rename: "type")
+    kind: str
+    source: AnthSource
+}
+
+@derive(std.Json)
+priv struct AnthMessage {
+    role: str
+    @std.Json(raw)
+    content: str
+}
+
+@derive(std.Json)
+priv struct AnthTool {
+    name: str
+    description: str
+    @std.Json(raw)
+    input_schema: str
+}
+
+@derive(std.Json)
+priv struct AnthRequest {
+    model: str
+    max_tokens: u64
+    stream: bool
+    system: str
+    @std.Json(raw)
+    messages: str
+    @std.Json(raw)
+    tools: str
+}
+
+/// The base64 payload of `data:<mime>;base64,<payload>`.
+pub fn image_data_payload(data_url: str) -> str {
+    let parts = data_url.split(",")
+    if parts.len() >= 2 { parts[1].clone() } else { "" }
+}
+
+/// The JSON body of `POST /v1/messages`.
+pub fn anthropic_request_json(config: AnthropicConfig, req: ChatRequest) -> str {
+    let system = ""
+    let pending_role = ""
+    let pending: Vec<str> = []
+    let msgs: Vec<str> = []
+    for m in req.messages {
+        match m {
+            .System { text } => {
+                if system.len() > 0 { system.push("\n\n") }
+                system.push(text)
+            },
+            .User { text } => {
+                if pending_role != "user" {
+                    if pending_role.len() > 0 {
+                        msgs.push(std.json.encode(AnthMessage { role: pending_role.clone(), content: "[${std.text.join(pending, ",")}]" }))
+                        pending.clear()
+                    }
+                    pending_role = "user"
+                }
+                pending.push(std.json.encode(AnthText { kind: "text", text: text.clone() }))
+            },
+            .Assistant { message } => {
+                if pending_role.len() > 0 {
+                    msgs.push(std.json.encode(AnthMessage { role: pending_role.clone(), content: "[${std.text.join(pending, ",")}]" }))
+                    pending.clear()
+                    pending_role = ""
+                }
+                let blocks: Vec<str> = []
+                if message.text.len() > 0 { blocks.push(std.json.encode(AnthText { kind: "text", text: message.text.clone() })) }
+                for tc in message.tool_calls {
+                    let a = tc.args.trim()
+                    let input = if a.len() >= 2 && a.starts_with("{") { a.clone() } else { "{}" }
+                    blocks.push(std.json.encode(AnthToolUse { kind: "tool_use", id: tc.id.clone(), name: tc.name.clone(), input }))
+                }
+                msgs.push(std.json.encode(AnthMessage { role: "assistant", content: "[${std.text.join(blocks, ",")}]" }))
+            },
+            .ToolResult { call_id, text, images, .. } => {
+                if pending_role != "user" {
+                    if pending_role.len() > 0 {
+                        msgs.push(std.json.encode(AnthMessage { role: pending_role.clone(), content: "[${std.text.join(pending, ",")}]" }))
+                        pending.clear()
+                    }
+                    pending_role = "user"
+                }
+                let content = if images.len() == 0 {
+                    std.json.encode(text.clone())
+                } else {
+                    let parts: Vec<str> = [std.json.encode(AnthText { kind: "text", text: text.clone() })]
+                    for img in images {
+                        parts.push(std.json.encode(AnthImage { kind: "image", source: AnthSource { kind: "base64", media_type: img.mime.clone(), data: image_data_payload(img.data_url.clone()) } }))
+                    }
+                    "[${std.text.join(parts, ",")}]"
+                }
+                pending.push(std.json.encode(AnthToolResult { kind: "tool_result", tool_use_id: call_id.clone(), content }))
+            },
+        }
+    }
+    if pending_role.len() > 0 {
+        msgs.push(std.json.encode(AnthMessage { role: pending_role.clone(), content: "[${std.text.join(pending, ",")}]" }))
+    }
+    let tools: Vec<str> = []
+    for t in req.tools {
+        tools.push(std.json.encode(AnthTool { name: t.name.clone(), description: t.description.clone(), input_schema: t.parameters.clone() }))
+    }
+    let wire = AnthRequest {
+        model: config.model.clone(),
+        max_tokens: if config.max_tokens > 0 { config.max_tokens } else { 4096 },
+        stream: true,
+        system,
+        messages: "[${std.text.join(msgs, ",")}]",
+        tools: "[${std.text.join(tools, ",")}]",
+    }
+    std.json.encode(wire)
+}
+
+pub struct AnthStream {
+    tool_block: Map<u64, u64>
+    next_tool: u64
+}
+
+pub fn anth_stream_new() -> AnthStream {
+    AnthStream { tool_block: Map.new(), next_tool: 0 }
+}
+
+priv enum AnthEv {
+    Text { delta: str }
+    Thinking { delta: str }
+    Tool { block: u64, id: str, name: str }
+    ToolArgs { block: u64, delta: str }
+    Stop
+    Err { message: str }
+    Other
+}
+
+priv fn parse_anthropic_event(data: str) -> AnthEv fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(data))
+    let kind = c.field("type")?.as_str()?
+    if kind == "content_block_start" {
+        let idx = c.field("index")?.as_u64()?
+        let block = c.field("content_block")?
+        if block.get_field("type")? is .Some(t) {
+            if t.as_str()? == "tool_use" {
+                return AnthEv.Tool { block: idx, id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()? }
+            }
+        }
+    }
+    if kind == "content_block_delta" {
+        let idx = c.field("index")?.as_u64()?
+        let d = c.field("delta")?
+        let dt = d.field("type")?.as_str()?
+        if dt == "text_delta" { return AnthEv.Text { delta: d.field("text")?.as_str()? } }
+        if dt == "thinking_delta" { return AnthEv.Thinking { delta: d.field("thinking")?.as_str()? } }
+        if dt == "input_json_delta" { return AnthEv.ToolArgs { block: idx, delta: d.field("partial_json")?.as_str()? } }
+    }
+    if kind == "message_stop" { return AnthEv.Stop }
+    if kind == "error" {
+        let e = c.field("error")?
+        return AnthEv.Err { message: e.field("message")?.as_str()? }
+    }
+    AnthEv.Other
+}
+
+priv fn anth_emit(move d: Delta, mut a: Assembler, on_delta: |Delta| -> bool) -> bool {
+    let go = on_delta(d)
+    a.push(move d)
+    go
+}
+
+pub fn on_anthropic_event(data: str, mut st: AnthStream, mut a: Assembler, on_delta: |Delta| -> bool) -> bool {
+    let ev = try { parse_anthropic_event(data)? } catch { std.json.Bad { .. } => AnthEv.Other }
+    match ev {
+        .Text { delta } => anth_emit(Delta.Text(delta), mut a, on_delta),
+        .Thinking { delta } => anth_emit(Delta.Reasoning(delta), mut a, on_delta),
+        .Tool { block, id, name } => {
+            let ti = st.next_tool
+            st.next_tool += 1
+            st.tool_block.insert(block, ti)
+            anth_emit(Delta.ToolStart { index: ti, id, name }, mut a, on_delta)
+        },
+        .ToolArgs { block, delta } => {
+            let ti = st.tool_block.lookup(block) ?? 0
+            anth_emit(Delta.ToolArgs { index: ti, args: delta }, mut a, on_delta)
+        },
+        .Stop => anth_emit(Delta.Done, mut a, on_delta),
+        .Err { message } => anth_emit(Delta.Error(message), mut a, on_delta),
+        .Other => true,
+    }
+}
+
+/// The live Claude provider: Anthropic Messages API over SSE with a stored OAuth access token.
+pub layer Llm.Anthropic(config: AnthropicConfig): Llm needs { Transport } {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError } {
+        let body = anthropic_request_json(config, req)
+        let headers = "anthropic-version: 2023-06-01\nanthropic-beta: oauth-2025-04-20"
+        let a = Assembler.new()
+        let st = anth_stream_new()
+        let outcome = try {
+            Transport.post_sse(
+                SseRequest { url: "${config.base_url}/v1/messages", bearer: config.access.clone(), body, headers },
+                { data => on_anthropic_event(data, mut st, mut a, on_delta) },
+            )?
+        } catch {
+            TransportError { detail } => fail LlmError.Transport { detail },
+        }
+        if outcome.status < 200 || outcome.status > 299 {
+            fail LlmError.Status { code: outcome.status, body: outcome.body }
+        }
+        if Assembler.api_error(a) is .Some(detail) {
+            fail LlmError.Api { detail }
+        }
+        a.finish()
+    }
+}

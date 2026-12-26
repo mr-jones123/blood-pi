@@ -6,6 +6,7 @@ pub struct SseRequest {
     url: str
     bearer: str
     body: str
+    headers: str = ""
 }
 
 /// How the exchange ended: the status, and the body when it was not a streamed 2xx.
@@ -36,6 +37,14 @@ pub layer Transport.Live(config: http.StreamConfig, cancel: std.tasks.CancelToke
                 .with_header("content-type", "application/json")?
                 .with_header("accept", "text/event-stream")?
             let authorized = if req.bearer.len() > 0 { request.with_bearer(req.bearer)? } else { request }
+            for line in req.headers.lines() {
+                let trimmed = line.trim()
+                if trimmed.len() == 0 { continue }
+                let kv = trimmed.split(":")
+                if kv.len() == 2 {
+                    authorized = authorized.with_header(kv[0].trim().clone(), kv[1].trim().clone())?
+                }
+            }
             authorized.with_json_body(req.body)
         } catch {
             e => fail TransportError { detail: "invalid header" },

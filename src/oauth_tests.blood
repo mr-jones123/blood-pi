@@ -3,7 +3,7 @@ namespace blood_pi
 priv fn provider(id: str) -> OAuthProvider {
     match oauth_provider(id) {
         .Some(p) => p,
-        .None => OAuthProvider { id: "none", client_id: "", authorize_url: "", token_url: "", scopes: [], extra_query: "", redirect_uri: "", json_body: false },
+        .None => OAuthProvider { id: "none", client_id: "", authorize_url: "", token_url: "", refresh_url: "", scopes: [], extra_query: "", redirect_uri: "", json_body: false, callback_port: 0 },
     }
 }
 
@@ -33,12 +33,20 @@ test "authorize URLs carry client id, scopes, PKCE, state and provider extras" {
     assert oauth_provider("nope") is .None
 }
 
-test "extract_code reads a pasted redirect URL or a bare code" {
-    assert extract_code("http://localhost:54545/callback?code=abc123&state=zz") is .Some("abc123")
-    assert extract_code("  abc123  ") is .Some("abc123")
-    assert extract_code("http://x/?state=zz&code=xyz") is .Some("xyz")
-    assert extract_code("") is .None
-    assert extract_code("http://x/?code=&state=zz") is .None
+test "loopback callbacks require exactly one matching state" {
+    assert callback_code("/callback?code=abc", "/callback", "zz") is .None
+    assert callback_code("/callback?code=abc&state=xx", "/callback", "zz") is .None
+    assert callback_code("/callback?code=abc&state=zz&state=zz", "/callback", "zz") is .None
+    assert callback_code("/other?code=abc&state=zz", "/callback", "zz") is .None
+    assert callback_code("/callback?code=abc%2B123%3D&state=zz", "/callback", "zz") is .Some("abc+123=")
+}
+
+test "pasted redirects also require matching state and the expected URL" {
+    let url = "http://localhost:1455/auth/callback"
+    assert callback_code("${url}?code=abc", url, "zz") is .None
+    assert callback_code("${url}?code=abc&state=bad", url, "zz") is .None
+    assert callback_code("${url}?state=zz&code=abc", url, "zz") is .Some("abc")
+    assert callback_code("abc", url, "zz") is .None
 }
 
 test "token bodies are JSON for anthropic and form-encoded for codex" {
@@ -77,4 +85,31 @@ test "token responses parse access, refresh, expiry and identity" {
     }
     assert parse_tokens(a, r#"{"error":"bad"}"#) is .None
     assert parse_tokens(a, "not json") is .None
+}
+
+test "refresh requests use each provider's refresh endpoint and shape" {
+    let a = provider("anthropic")
+    assert a.token_url == "https://api.anthropic.com/v1/oauth/token"
+    assert a.refresh_url == "https://platform.claude.com/v1/oauth/token"
+    let ra = refresh_body(a, "R")
+    assert ra.contains(r#""grant_type":"refresh_token""#)
+    assert ra.contains(r#""refresh_token":"R""#)
+    assert ra.contains("user:plugins")
+    assert !ra.contains("refresh_reason")
+    let c = provider("codex")
+    assert c.refresh_url == "https://auth.openai.com/oauth/token"
+    let rc = refresh_body(c, "R")
+    assert rc.contains("grant_type=refresh_token")
+    assert rc.contains("refresh_token=R")
+    assert rc.contains("refresh_reason=proactive_expiry")
+}
+
+test "freshness treats legacy and nearly expired tokens as needing refresh" {
+    let fresh = OAuthTokens { provider: "anthropic", access: "a", refresh: "r", expires_in: 3600, obtained_at: 1000 }
+    assert tokens_fresh(fresh, 1200)
+    assert !tokens_fresh(fresh, 4301)
+    let legacy = OAuthTokens { provider: "anthropic", access: "a", refresh: "r", expires_in: 3600, obtained_at: 0 }
+    assert !tokens_fresh(legacy, 100)
+    let unknown = OAuthTokens { provider: "anthropic", access: "a", refresh: "r", expires_in: 0, obtained_at: 0 }
+    assert tokens_fresh(unknown, 100)
 }
