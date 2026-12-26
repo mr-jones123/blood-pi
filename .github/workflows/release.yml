@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             archive: darwin-arm64
             target: aarch64-apple-darwin
           - os: ubuntu-22.04
@@ -43,7 +43,7 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           git clone --depth 1 --branch v0.0.21 https://github.com/anomalyco/blood.git /tmp/blood-src
           mkdir -p /tmp/bin
-          (cd /tmp/blood-src/apps/bgrep && blood build bgrep.main -o /tmp/bin/bgrep)
+          (cd /tmp/blood-src/apps/bgrep && BLOOD_TOOLCHAIN=0.0.21 blood build bgrep.main -o /tmp/bin/bgrep)
           echo "/tmp/bin" >> "$GITHUB_PATH"
 
       - name: Check and test
