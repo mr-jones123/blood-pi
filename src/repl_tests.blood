@@ -60,7 +60,7 @@ test "the repl tool is reachable through the tool host" {
     provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
         let r = Repl.spawn()?
         let mutex = std.sync.Mutex.new(move r)
-        provide { Grep.Bgrep, Tools.Console(move mutex, false) } {
+        provide { Grep.Bgrep, Tools.Console(move mutex, false, all_tool_names()) } {
             let out = Tools.call(ToolCall { id: "c1", name: "repl", args: r#"{"code":"print(6*7)"}"# }, ".")?
             assert out.ok
             assert out.text == "42\n"

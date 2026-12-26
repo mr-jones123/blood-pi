@@ -1,0 +1,69 @@
+namespace blood_pi
+
+test "the log keeps its byte cap and evicts from the head" {
+    let l = LineLog.new(10)
+    assert LineLog.len(l) == 0
+    let dropped = LineLog.push(mut l, std.bytes.of_str("0123456789"))
+    assert dropped == 0
+    assert LineLog.len(l) == 10
+    let ev = LineLog.push(mut l, std.bytes.of_str("ab"))
+    assert ev == 2
+    assert LineLog.len(l) == 10
+    let snap = LineLog.snapshot(l)
+    assert snap.to_str()? == "23456789ab"
+}
+
+test "a stop on a running process is recorded once" {
+    let s = RunState { running: true, requested_stop: false, pid: 7, exit_code: -1 }
+    let s2 = request_stop(s)
+    assert stop_requested(s2)
+    let s3 = request_stop(s2)
+    assert stop_requested(s3)
+}
+
+test "mark_finished clears the stop request and records the exit" {
+    let s = RunState { running: true, requested_stop: true, pid: 7, exit_code: -1 }
+    let fin = mark_finished(s, 3)
+    assert !fin.running
+    assert !fin.requested_stop
+    assert fin.exit_code == 3
+}
+
+test "the live supervisor captures a real command and reaps it" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf 'hello'")
+        let sup = supervise(mut cmd, ".", 16)?
+        assert running(sup)
+        let out = reap(move sup)
+        assert out.code == 0
+        assert !out.stopped
+        assert LineLog.snapshot(out.log).to_str()? == "hello"
+    }
+}
+
+test "a small log cap keeps only the newest bytes of real output" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf '0123456789'")
+        let sup = supervise(mut cmd, ".", 4)?
+        let out = reap(move sup)
+        assert LineLog.snapshot(out.log).to_str()? == "6789"
+    }
+}
+
+test "stop kills a running process group promptly and reports it" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 30")
+        let sup = supervise(mut cmd, ".", 64)?
+        let t0 = std.perf.now_ns()
+        let out = stop(move sup)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert out.stopped
+        assert ms < 1500
+    }
+}

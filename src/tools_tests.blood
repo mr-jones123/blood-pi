@@ -194,3 +194,46 @@ test "the bgrep layer searches a subdirectory and keeps paths relative to the ro
         assert hits[0].text == "beta"
     }
 }
+
+test "read pages through a file with offset and limit" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, Grep.Bgrep, Tools.Local } {
+        std.sys.Fs.make_dir_all("work")?
+        let _ = t_call("write", r#"{"path":"lines.txt","text":"one\ntwo\nthree\nfour\n"}"#, "work")?
+        let page = t_call("read", r#"{"path":"lines.txt","offset":2,"limit":2}"#, "work")?
+        assert page.ok
+        assert page.text == "two\nthree\n[lines 2-3 of 4; continue with offset 4]"
+        let tail = t_call("read", r#"{"path":"lines.txt","offset":4}"#, "work")?
+        assert tail.text == "four"
+        let past = t_call("read", r#"{"path":"lines.txt","offset":9}"#, "work")?
+        assert !past.ok
+        assert past.text.contains("past the end")
+    }
+}
+
+test "tool selection parses all, none and named tools" {
+    let all = tool_selection("all") ?? []
+    assert all.len() == 7
+    let none = tool_selection("none") ?? all
+    assert none.len() == 0
+    let two = tool_selection("read, grep") ?? []
+    assert two.len() == 2
+    assert two[0] == "read" && two[1] == "grep"
+    assert tool_selection("read,nope") is .None
+    let specs = tool_specs_selected(false, two)
+    assert specs.len() == 2
+    assert specs[0].name == "read" && specs[1].name == "grep"
+}
+
+test "a scoped tool host refuses tools outside its allowlist" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, Grep.Bgrep, Tools.LocalScoped(["read"]) } {
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.Fs.write("work/a.txt", std.bytes.of_str("hello"))?
+        let yes = t_call("read", r#"{"path":"a.txt"}"#, "work")?
+        assert yes.ok && yes.text == "hello"
+        let denied = t_call("write", r#"{"path":"b.txt","text":"x"}"#, "work")?
+        assert !denied.ok
+        assert denied.text == "tool write is not enabled"
+        let found = std.sys.Fs.exists("work/b.txt") ?? true
+        assert !found
+    }
+}

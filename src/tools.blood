@@ -28,8 +28,8 @@ pub fn tool_specs_for(context_repl: bool) -> Vec<ToolSpec> {
     let specs: Vec<ToolSpec> = []
     specs.push(ToolSpec {
         name: "read",
-        description: "Read a UTF-8 text file. Returns its contents, clipped to a budget.",
-        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory"}},"required":["path"]}"#,
+        description: "Read a UTF-8 text file. Returns its contents, clipped to a budget. Use offset (1-based line) and limit (lines) to page through large files.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative to the working directory"},"offset":{"type":"integer","description":"First line to read, 1-based (default 1)"},"limit":{"type":"integer","description":"Maximum lines to return (default: all remaining)"}},"required":["path"]}"#,
     })
     specs.push(ToolSpec {
         name: "write",
@@ -66,9 +66,52 @@ pub fn tool_specs_for(context_repl: bool) -> Vec<ToolSpec> {
     specs
 }
 
+/// Every tool name the harness knows.
+pub fn all_tool_names() -> Vec<str> {
+    ["read", "write", "edit", "bash", "grep", "find", "repl"]
+}
+
+/// Parses `--tools`: "all", "none", or a comma-separated allowlist of tool names.
+/// None means a name was unknown, so the CLI can reject the flag.
+pub fn tool_selection(spec: str) -> Option<Vec<str>> {
+    let trimmed = spec.trim()
+    if trimmed == "all" { return .Some(all_tool_names()) }
+    if trimmed == "none" { return .Some([]) }
+    let out: Vec<str> = []
+    let known = all_tool_names()
+    for part in trimmed.split(",") {
+        let name = part.trim()
+        if name.len() == 0 { continue }
+        if !known.contains(name) { return .None }
+        out.push(name.clone())
+    }
+    .Some(out)
+}
+
+/// The tool menu restricted to `names`, in menu order.
+pub fn tool_specs_selected(context_repl: bool, names: Vec<str>) -> Vec<ToolSpec> {
+    let specs: Vec<ToolSpec> = []
+    for s in move tool_specs_for(context_repl) {
+        if names.contains(s.name.clone()) { specs.push(s) }
+    }
+    specs
+}
+
+/// The plain tool host restricted to an allowlist: other calls are refused, not executed.
+pub layer Tools.LocalScoped(move names: Vec<str>): Tools needs { std.sys.Fs, std.sys.Process, Grep } {
+    fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
+        if !names.contains(call.name.clone()) {
+            return ToolOutcome { text: "tool ${call.name} is not enabled", ok: false }
+        }
+        local_call(call, root)?
+    }
+}
+
 @derive(std.Json)
 priv struct ReadArgs {
     path: str
+    offset: u64 = 0
+    limit: u64 = 0
 }
 
 @derive(std.Json)
@@ -158,7 +201,21 @@ priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
         std.Malformed { .. } => return fail_text("${a.path} is not UTF-8 text"),
     }
-    ok_text(clip(text, MAX_OUT))
+    if a.offset <= 1 && a.limit == 0 { return ok_text(clip(text, MAX_OUT)) }
+    let lines = text.lines()
+    let total = lines.len()
+    let start = if a.offset > 1 { a.offset - 1 } else { 0 }
+    if total > 0 && start >= total { return fail_text("offset ${a.offset} is past the end of ${a.path} (${total} lines)") }
+    let end = if a.limit > 0 && start + a.limit < total { start + a.limit } else { total }
+    let out = ""
+    let i = start
+    while i < end {
+        if i > start { out.push("\n") }
+        out.push(lines[i])
+        i += 1
+    }
+    if end < total { out.push("\n[lines ${start + 1}-${end} of ${total}; continue with offset ${end + 1}]") }
+    ok_text(clip(out, MAX_OUT))
 }
 
 priv fn tool_write(a: WriteArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {

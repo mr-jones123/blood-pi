@@ -154,6 +154,32 @@ bgrep-spawn median 6.00 ms/query (sum 154 ms) vs index 0.89 ms (sum 20.6 ms) —
 build 17 ms warm, 91 ms cold; query + refresh 2.36 ms (2.5x); peak RSS 46 MB vs 8.5 MB.
 All 20 hit sets matched `bgrep` exactly, and refresh picks up edits, additions and removals.
 
+### Tool scope
+
+`--tools` accepts `all`, `none`, or a comma list (`--tools read,grep,find`). The menu sent to the
+model lists only the allowed tools, and the tool host refuses any other call
+(`tool X is not enabled`); `repl` only runs with `--context repl`.
+
+### Process supervisor
+
+`src/supervisor.blood` runs one child in its own process group with a byte-capped log:
+`supervise`, `drain_ready` (non-blocking poll), `stop` (aborts the whole group, reaps, returns
+promptly) and `reap` (waits, returns exit code and log). Tests cover real child capture, log
+eviction, and stopping a `sleep 30`.
+
+### Resource budgets
+
+`src/budget_tests.blood` wraps hot helpers in `@budget(...)`: `trim_ws` must allocate and copy
+nothing, the loop machine replay must stay inside 10,000 steps and zero allocations, and
+`decode_chunk_into` into a reused buffer must stay within 4 allocations. A violation traps and
+fails the test.
+
+### C library
+
+`blood build blood_pi --emit cdylib --emit-header /tmp/bpi.h -o /tmp/libbpi.dylib` exports
+`bpi_capi_version`, `bpi_tool_count` and `bpi_trimmed_len` (`src/capi.blood`); loaded with Python
+ctypes it returned version 1, 7 tools, and trimmed length 2 for `"  hi  "`.
+
 ## Tests and checks
 
 ```sh

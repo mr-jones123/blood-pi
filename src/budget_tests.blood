@@ -1,0 +1,42 @@
+namespace blood_pi
+
+/// SSE whitespace trimming works on borrowed bytes; the budget proves it allocates and copies nothing.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_trim_ws(d: [u8]) -> u64 {
+    trim_ws(d).len()
+}
+
+test "trim_ws meets a zero-allocation, zero-copy budget" {
+    let d = std.bytes.of_str("  hi  ")
+    assert budget_trim_ws(d) == 2
+    let empty = std.bytes.of_str("   ")
+    assert budget_trim_ws(empty) == 0
+}
+
+/// The loop state machine replays one turn and one tool call inside a small step and allocation budget.
+@budget(max_steps: 10_000, max_heap_allocs: 0)
+priv fn budget_loop_replay() -> u64 {
+    let m = LoopModel { max_turns: 2 }
+    let s0 = LoopState { phase: 0, pending: 0, turns: 0 }
+    let .Some(s1) = loop_step(m, s0, .Reply { calls: 1 }) else { return 0 }
+    let .Some(s2) = loop_step(m, s1, .ToolDone) else { return 0 }
+    let .Some(s3) = loop_step(m, s2, .Reply { calls: 0 }) else { return 0 }
+    s3.turns.to_u64()
+}
+
+test "the loop machine replays inside its step and allocation budget" {
+    assert budget_loop_replay() == 2
+}
+
+/// Decoding an SSE text chunk into a reused buffer stays within its allocation budget.
+@budget(max_heap_allocs: 4)
+priv fn budget_decode_into(chunk: [u8], mut out: Vec<Delta>) -> u64 {
+    decode_chunk_into(chunk, mut out) ?? ()
+    out.len()
+}
+
+test "decoding an SSE text chunk stays within its allocation budget" {
+    let chunk = std.bytes.of_str(r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#)
+    let out: Vec<Delta> = Vec.with_capacity<Delta>(4)
+    assert budget_decode_into(chunk, mut out) == 1
+}

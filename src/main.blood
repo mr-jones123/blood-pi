@@ -34,8 +34,8 @@ pub struct TuiArgs {
     /// Working directory for tools
     @cli.Command(help: "Working directory for tools")
     root: str = ".",
-    /// Tools to offer: `all` or `none`
-    @cli.Command(help: "Tools to offer: all or none")
+    /// Tools to offer: `all`, `none`, or a comma list (`read,grep,find`)
+    @cli.Command(help: "Tools to offer: all, none, or a comma list (read,write,edit,bash,grep,find,repl)")
     tools: str = "all",
     /// Context mode: `full` or `repl`
     @cli.Command(help: "Context mode: full or repl")
@@ -86,8 +86,8 @@ pub struct RunArgs {
     /// Working directory for tools
     @cli.Command(help: "Working directory for tools")
     root: str = ".",
-    /// Tools to offer: `all` or `none`
-    @cli.Command(help: "Tools to offer: all or none")
+    /// Tools to offer: `all`, `none`, or a comma list (`read,grep,find`)
+    @cli.Command(help: "Tools to offer: all, none, or a comma list (read,write,edit,bash,grep,find,repl)")
     tools: str = "all",
     /// Context mode: `full` keeps tool output in the transcript, `repl` keeps big results as blobs in the interpreter
     @cli.Command(help: "Context mode: full or repl")
@@ -190,6 +190,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 say_err("bpi: --thinking must be auto, low, medium, or high")
                 return 2
             }
+            if tool_selection(args.tools).is_none() {
+                say_err("bpi: --tools must be all, none, or a comma list of: read, write, edit, bash, grep, find, repl")
+                return 2
+            }
             let ep = try {
                 resolve_endpoint(args.provider, args.base_url, args.model, args.api_key)?
             } catch {
@@ -228,17 +232,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 /// inside the provide that owns it, so its linear child is closed when the run ends.
 priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken) -> u8
     needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let names = tool_selection(args.tools) ?? all_tool_names()
     if args.context == "repl" {
         if spawn_repl() is .Some(r) {
             let guard = std.sync.Mutex.new(move r)
-            provide { Tools.Console(move guard, true) } {
+            provide { Tools.Console(move guard, true, move names) } {
                 run_once(args)
             }
         } else {
             1
         }
     } else {
-        provide { Tools.Local } {
+        provide { Tools.LocalScoped(move names) } {
             run_once(args)
         }
     }
@@ -355,7 +360,8 @@ priv fn run_once(args: RunArgs) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys
     if args.prompt.len() > 0 {
         messages.push(Message.User { text: args.prompt.clone() })
     }
-    let specs: Vec<ToolSpec> = if args.tools == "none" { [] } else { tool_specs_for(args.context == "repl") }
+    let names = tool_selection(args.tools) ?? all_tool_names()
+    let specs: Vec<ToolSpec> = tool_specs_selected(args.context == "repl", names)
     let outcome = try {
         run_agent(mut messages, specs, args.max_turns, args.root, { ev => {
             if args.turn_events || !(ev is .TurnStart) { emit(ev) }

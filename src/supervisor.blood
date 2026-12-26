@@ -1,0 +1,138 @@
+namespace blood_pi
+
+/// The process supervisor: runs one child (in its own process group on POSIX) and returns
+/// its output. `stop` terminates the group; the child is always reaped. The feature splits
+/// into a pure, testable core (a bounded `LineLog`, a `RunState` model) and a `Supervise`
+/// service backed by `Supervise.Live` (real spawn) or `Supervise.Test`. This file keeps the
+/// pure core so tests need no live OS.
+pub struct LineLog {
+    bytes: std.bytes.Bytes
+    cap: u64
+}
+
+@derive(Eq)
+pub struct RunState {
+    running: bool
+    requested_stop: bool
+    pid: u64
+    exit_code: i32
+}
+
+pub fn LineLog.new(cap: u64) -> LineLog {
+    LineLog { bytes: std.bytes.Bytes.new(), cap: if cap == 0 { 16 } else { cap } }
+}
+
+/// The allocated bytes in the log (for tests).
+pub fn LineLog.len(l: LineLog) -> u64 { l.bytes.len() }
+
+/// Appends `added`, evicting from the head to keep the cap; returns bytes evicted.
+pub fn LineLog.push(mut l: LineLog, added: [u8]) -> u64 {
+    let n = added.len()
+    if n == 0 { return 0 }
+    l.bytes.push_bytes(added)
+    let cap = l.cap
+    let len = l.bytes.len()
+    let over = if len > cap { len - cap } else { 0 }
+    if over > 0 { l.bytes.consume(over) }
+    if over > n { n } else { over }
+}
+
+/// The bytes currently held, as a copy.
+pub fn LineLog.snapshot(l: LineLog) -> std.bytes.Bytes { l.bytes.clone() }
+
+/// The pure transition rule for asking a process to stop.
+pub fn request_stop(s: RunState) -> RunState {
+    if s.running { RunState { running: s.running, requested_stop: true, pid: s.pid, exit_code: s.exit_code } }
+    else { s }
+}
+
+/// The pure transition for a process that ended on its own.
+pub fn mark_finished(s: RunState, code: i32) -> RunState {
+    RunState { running: false, requested_stop: false, pid: s.pid, exit_code: code }
+}
+
+/// Whether this child was asked to stop before it ended.
+pub fn stop_requested(s: RunState) -> bool { s.requested_stop }
+
+
+/// Why a supervised command could not start or finish.
+@derive(Eq, Show)
+pub struct SuperError {
+    detail: str
+}
+
+/// One supervised child: linear, consume it with `reap` or `stop`.
+pub struct SuperChild {
+    child: std.sys.IoChild
+    state: RunState
+    log: LineLog
+}
+
+/// How a supervised child ended: exit code (or -1 when stopped), whether a stop was asked for, and its bounded log.
+pub struct SuperOutcome {
+    code: i32
+    stopped: bool
+    log: LineLog
+}
+
+pub fn supervise(mut cmd: std.sys.Command, root: str, log_cap: u64) -> SuperChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.in_dir(mut cmd, root)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let pid = std.sys.IoChild.pid(child)
+    SuperChild {
+        child,
+        state: RunState { running: true, requested_stop: false, pid: pid.to_u64(), exit_code: -1 },
+        log: LineLog.new(log_cap),
+    }
+}
+
+/// Reads whatever stdout is ready now into the bounded log, without blocking. Returns bytes read.
+pub fn drain_ready(mut s: SuperChild) -> u64 {
+    let chunk = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while true {
+        let n = try { std.sys.IoChild.read_stdout_within(mut s.child, mut chunk, 0)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 { break }
+        total += n
+        let _ = LineLog.push(mut s.log, chunk.view_of())
+        chunk.clear()
+    }
+    total
+}
+
+/// Asks the child to stop: aborts its process group and reaps it. Consumes the handle.
+pub fn stop(move s: SuperChild) -> SuperOutcome needs { std.sys.Process } {
+    let SuperChild { child, state, log } = move s
+    std.sys.IoChild.abort(move child)
+    let st = request_stop(state)
+    SuperOutcome { code: st.exit_code, stopped: true, log }
+}
+
+/// Whether the child is still running.
+pub fn running(s: SuperChild) -> bool { s.state.running }
+
+/// Waits for the child to exit, reaps it and returns the exit code and log. Consumes the handle.
+pub fn reap(move s: SuperChild) -> SuperOutcome needs { std.sys.Process } {
+    let SuperChild { child, state, log } = move s
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.IoChild.read_stdout_some(mut child, mut chunk)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 { break }
+        let _ = LineLog.push(mut log, chunk.view_of())
+        chunk.clear()
+    }
+    let exit = try { std.sys.IoChild.close_exit(move child)? } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let code: i32 = match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+    SuperOutcome { code, stopped: state.requested_stop, log }
+}

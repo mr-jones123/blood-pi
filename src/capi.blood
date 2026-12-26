@@ -1,0 +1,17 @@
+namespace blood_pi
+
+/// Version of the exported C surface; bump when a signature changes.
+@export("bpi_capi_version")
+pub fn capi_version() -> u32 { 1 }
+
+/// Bytes `trim_ws` keeps from an SSE `data:` payload (leading/trailing ASCII whitespace stripped).
+@export("bpi_trimmed_len")
+pub fn capi_trimmed_len(data: [u8]) -> u32 {
+    trim_ws(data).len().to_u32()
+}
+
+/// How many tools the harness knows (the `--tools all` set).
+@export("bpi_tool_count")
+pub fn capi_tool_count() -> u32 {
+    all_tool_names().len().to_u32()
+}

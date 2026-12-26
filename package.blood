@@ -2,7 +2,7 @@ Package {
     name: "blood_pi"
     version: "0.1.0"
     entry: "blood_pi.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["bpi_*"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
