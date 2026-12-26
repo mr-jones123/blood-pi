@@ -45,3 +45,14 @@ test "a provider without a key env resolves with an empty key" {
         assert ep.model.contains("makora-dreamer")
     }
 }
+
+test "the capability table knows deepseek-flash and falls back for unknown models" {
+    let d = caps_of("deepseek", "deepseek-flash")
+    assert d.images && d.reasoning
+    assert d.context_window == 1_000_000 && d.max_tokens == 384_000
+    assert d.image_max_width == 2000 && d.image_max_height == 2000
+    assert d.image_max_bytes == 4_718_592 && d.image_jpeg_quality == 80
+    let u = caps_of("ollama", "llama3")
+    assert !u.images && !u.reasoning
+    assert u.image_max_width == 2000 && u.image_max_bytes == 4_718_592
+}

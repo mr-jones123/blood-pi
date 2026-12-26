@@ -204,6 +204,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             }
             let source = std.tasks.CancelSource.new()
             let tok = source.token()
+            let caps = caps_of(args.provider, ep.model)
             let stream_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true }
             let oc = OpenAiConfig {
                 base_url: ep.base_url.clone(),
@@ -220,7 +221,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 Llm.OpenAi(oc),
                 Grep.Bgrep,
             } {
-                run_with_tools(args, tok)
+                run_with_tools(args, tok, caps)
             }
             std.tasks.CancelSource.close(move source)
             code
@@ -230,20 +231,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
 /// Picks the tool host for the context mode and runs one prompt. The interpreter is created
 /// inside the provide that owns it, so its linear child is closed when the run ends.
-priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken) -> u8
+priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken, caps: ModelCaps) -> u8
     needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let names = tool_selection(args.tools) ?? all_tool_names()
     if args.context == "repl" {
         if spawn_repl() is .Some(r) {
             let guard = std.sync.Mutex.new(move r)
-            provide { Tools.Console(move guard, true, move names) } {
+            provide { Tools.Console(move guard, true, move names, caps) } {
                 run_once(args)
             }
         } else {
             1
         }
     } else {
-        provide { Tools.LocalScoped(move names) } {
+        provide { Tools.LocalScoped(move names, caps) } {
             run_once(args)
         }
     }

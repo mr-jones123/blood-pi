@@ -43,6 +43,51 @@ pub fn provider_named(name: str) -> Option<Provider> {
     .None
 }
 
+/// What a model can take: vision input, reasoning, context/output limits and image resize limits.
+@derive(Eq, Show, Copy)
+pub struct ModelCaps {
+    images: bool
+    reasoning: bool
+    context_window: u64
+    max_tokens: u64
+    image_max_width: u32
+    image_max_height: u32
+    image_max_bytes: u64
+    image_jpeg_quality: u32
+}
+
+/// Fallback caps for an unknown model: text-only assumed, pi default image limits.
+pub fn default_caps() -> ModelCaps {
+    ModelCaps {
+        images: false,
+        reasoning: false,
+        context_window: 0,
+        max_tokens: 0,
+        image_max_width: 2000,
+        image_max_height: 2000,
+        image_max_bytes: 4_718_592,
+        image_jpeg_quality: 80,
+    }
+}
+
+/// Capability table sourced from pi's `models-store.json` (`input`, `reasoning`,
+/// `contextWindow`, `maxTokens`, `inputLimits.images.resize`). Unknown pairs get `default_caps()`.
+pub fn caps_of(provider: str, model: str) -> ModelCaps {
+    if provider == "deepseek" && model == "deepseek-flash" {
+        return ModelCaps {
+            images: true,
+            reasoning: true,
+            context_window: 1_000_000,
+            max_tokens: 384_000,
+            image_max_width: 2000,
+            image_max_height: 2000,
+            image_max_bytes: 4_718_592,
+            image_jpeg_quality: 80,
+        }
+    }
+    default_caps()
+}
+
 /// Where one run talks and what model it calls.
 @derive(Eq, Show)
 pub struct Endpoint {

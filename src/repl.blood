@@ -227,7 +227,7 @@ priv fn close_guarded(move m: std.sync.Mutex<Repl>) needs { std.sys.Process } {
 
 /// The tool host with a persistent Python interpreter behind the `repl` tool.
 /// With `context_repl: true`, a tool result over BLOB_THRESHOLD bytes becomes a `blob_N` handle.
-pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool, move names: Vec<str>): Tools
+pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool, move names: Vec<str>, move caps: ModelCaps): Tools
     needs { std.sys.Fs, std.sys.Process, Llm, std.tasks.Tasks, Grep } {
     defer close_guarded(move repl)
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
@@ -243,7 +243,7 @@ pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool, mov
             }
             return ToolOutcome { text, ok: true }
         }
-        let out = local_call(call, root)?
+        let out = local_call_with(call, root, caps)?
         if context_repl && out.text.len() > BLOB_THRESHOLD {
             let handle = repl.with { mut r =>
                 try { r.define_blob(out.text)? } catch { e => "repl failed: ${e.detail}" }

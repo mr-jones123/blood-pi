@@ -99,12 +99,12 @@ pub fn tool_specs_selected(context_repl: bool, names: Vec<str>) -> Vec<ToolSpec>
 }
 
 /// The plain tool host restricted to an allowlist: other calls are refused, not executed.
-pub layer Tools.LocalScoped(move names: Vec<str>): Tools needs { std.sys.Fs, std.sys.Process, Grep } {
+pub layer Tools.LocalScoped(move names: Vec<str>, move caps: ModelCaps): Tools needs { std.sys.Fs, std.sys.Process, Grep } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         if !names.contains(call.name.clone()) {
             return ToolOutcome { text: "tool ${call.name} is not enabled", ok: false }
         }
-        local_call(call, root)?
+        local_call_with(call, root, caps)?
     }
 }
 
@@ -207,7 +207,7 @@ pub fn image_mime_of(data: [u8]) -> Option<str> {
     .None
 }
 
-priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
+priv fn tool_read(a: ReadArgs, root: str, caps: ModelCaps) -> ToolOutcome needs { std.sys.Fs } {
     let full = at(root, a.path)
     let bytes = try { std.sys.Fs.read(full)? } catch {
         std.sys.IoError { .. } => return fail_text("could not read ${a.path}"),
@@ -215,7 +215,7 @@ priv fn tool_read(a: ReadArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     if image_mime_of(bytes) is .Some(sniffed) {
         let attached: Vec<u8> = bytes.clone()
         let out_mime = sniffed.clone()
-        match image.normalize(bytes, image.Limits {}) {
+        match image.normalize(bytes, image.Limits { max_width: caps.image_max_width, max_height: caps.image_max_height, max_base64_bytes: caps.image_max_bytes }) {
             .Unchanged => (),
             .Content { bytes: nb, mime } => {
                 attached = nb
@@ -336,9 +336,14 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 
 /// Answers tool calls from the local machine: six tools over `std.sys.Fs`, `std.sys.Process` and `Grep`.
 pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, Grep } fails { ToolError } {
+    local_call_with(call, root, default_caps())?
+}
+
+/// Like `local_call`, with the capability limits of the active model (used by `read` for image resizing).
+pub fn local_call_with(move call: ToolCall, root: str, caps: ModelCaps) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, Grep } fails { ToolError } {
     if call.name == "read" {
         let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
-        return tool_read(a, root)
+        return tool_read(a, root, caps)
     }
     if call.name == "write" {
         let a = try { std.json.decode<WriteArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("write expects {path, text}") }

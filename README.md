@@ -160,6 +160,15 @@ All 20 hit sets matched `bgrep` exactly, and refresh picks up edits, additions a
 model lists only the allowed tools, and the tool host refuses any other call
 (`tool X is not enabled`); `repl` only runs with `--context repl`.
 
+### Model capabilities
+
+`caps_of(provider, model)` in `src/providers.blood` is a small model-capability table (vision,
+reasoning, context window, max output, image resize limits), sourced from pi's
+`models-store.json`: `deepseek-flash` has images, reasoning, 1 000 000 context, 384 000 max
+output, 2000×2000 / 4 718 592 base64-byte image limits. Unknown models get `default_caps()`
+(text-only, same image limits). `read` passes these limits to `image.normalize` via
+`local_call_with` / `Tools.LocalScoped(names, caps)`.
+
 ### Process supervisor
 
 `src/supervisor.blood` runs one child in its own process group with a byte-capped log:

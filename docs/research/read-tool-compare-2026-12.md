@@ -38,7 +38,9 @@ The default (no images) request JSON is unchanged.
 
 ## Still different
 
-- pi resizes through its own JS pipeline with per-model limits; bpi uses `image.Limits`
-  defaults (2000×2000, 5 MiB base64) and does not know the target model's own limits.
+- pi resizes through its own JS pipeline with per-model limits; bpi now reads per-model limits
+  from `caps_of(provider, model)` (`src/providers.blood`, sourced from pi's models-store.json:
+  `deepseek-flash` → 2000×2000, 4,718,592 base64 bytes, images on, 1M context, 384k output).
+  Unknown models fall back to `default_caps()` (text-only, same image limits).
 - pi's 2000-line/50 KiB cap versus bpi's 6000-byte `MAX_OUT` clip (bpi's tool output budget is
   smaller; the clip applies after paging).
