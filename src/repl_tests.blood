@@ -76,3 +76,25 @@ test "the sub-call budget is enforced" {
         assert out.contains("sub-call budget spent")
     }
 }
+
+test "the interpreter is kernel sandboxed to its root and temp directories" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Llm.Echo } {
+        let t = std.r#test.TempDir.with_prefix("bpi-repl-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = Repl.spawn_at(t.path())?
+        defer Repl.close(move r)
+        let inside = std.path.join(t.path(), "inside.txt")
+        let outside = "/private/var/tmp/bpi-repl-out-${std.sys.Process.pid()}"
+        let code = "open('${inside}', 'w').write('ok')\ntry:\n    open('${outside}', 'w').write('bad')\n    print('OUTSIDE_WRITTEN')\nexcept Exception as error:\n    print('OUTSIDE_BLOCKED', type(error).__name__)\n"
+        let out = r.run(code)?
+        assert std.sys.Fs.read_text(inside.clone())? == "ok"
+        if sandbox_available() {
+            assert out.contains("OUTSIDE_BLOCKED")
+            assert !std.sys.Fs.exists(outside.clone())?
+        } else {
+            let _ = try { std.sys.Fs.remove(outside.clone())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let cwd = r.run("import os; print(os.getcwd())")?
+        assert cwd.trim() == t.path().trim()
+    }
+}

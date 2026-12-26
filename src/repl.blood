@@ -133,12 +133,9 @@ priv struct JsonReply {
     error: str = ""
 }
 
-/// Starts a Python interpreter and waits until it says READY.
-pub fn Repl.spawn() -> Repl needs { std.sys.Process } fails { std.sys.IoError, ReplError } {
-    let cmd = std.sys.command("python3")
-    std.sys.arg(mut cmd, "-u")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, PY_DRIVER)
+/// Starts the kernel-sandboxed Python interpreter in `root` and waits until it says READY.
+pub fn Repl.spawn_at(root: str) -> Repl needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ReplError } {
+    let cmd = sandboxed_python("python3", ["-u", "-c", PY_DRIVER.clone()], root)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let r = Repl { child, lines: Lines.new(), blobs: 0, calls: 0 }
     let hello = try { r.lines.read_from(mut r.child, LINE_TIMEOUT_NS)? } catch {
@@ -151,6 +148,12 @@ pub fn Repl.spawn() -> Repl needs { std.sys.Process } fails { std.sys.IoError, R
         Repl.close(move r)
         fail ReplError { detail: "interpreter did not start: ${hello}" }
     }
+    r
+}
+
+/// Starts the sandboxed interpreter in the current directory.
+pub fn Repl.spawn() -> Repl needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ReplError } {
+    let r = Repl.spawn_at(".")?
     r
 }
 
@@ -228,7 +231,7 @@ priv fn close_guarded(move m: std.sync.Mutex<Repl>) needs { std.sys.Process } {
 /// The tool host with a persistent Python interpreter behind the `repl` tool.
 /// With `context_repl: true`, a tool result over BLOB_THRESHOLD bytes becomes a `blob_N` handle.
 pub layer Tools.Console(move repl: std.sync.Mutex<Repl>, context_repl: bool, move names: Vec<str>, move caps: ModelCaps): Tools
-    needs { std.sys.Fs, std.sys.Process, Llm, std.tasks.Tasks, Grep } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, Llm, std.tasks.Tasks, Grep } {
     defer close_guarded(move repl)
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         if !names.contains(call.name.clone()) {

@@ -1,0 +1,59 @@
+namespace blood_pi
+
+test "seatbelt profile denies by default, allows only listed writes, and toggles network" {
+    let p = SandboxPolicy { workspace: "/tmp/w", writable_roots: ["/tmp/w", "/private/tmp"], allow_network: false }
+    let text = seatbelt_profile(p)
+    assert text.starts_with("(version 1)\n(deny default)")
+    assert text.contains("(allow process*)")
+    assert text.contains("(allow file-read*)")
+    assert text.contains("(subpath \"/tmp/w\")")
+    assert text.contains("(subpath \"/private/tmp\")")
+    assert text.contains("(literal \"/dev/null\")")
+    assert !text.contains("(allow network*)")
+    let online = sandbox_allow_network(p, true)
+    assert seatbelt_profile(online).contains("(allow network*)")
+}
+
+test "kernel sandbox allows workspace writes and blocks outside writes and network" {
+    provide { std.sys.Host } {
+        if sandbox_available() {
+            let t = std.r#test.TempDir.with_prefix("bpi-sandbox")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let root = t.path()
+            let outside = "/private/var/tmp/bpi-sandbox-out-${std.sys.Process.pid()}"
+            let cmd = sandboxed_bash("printf ok > inside.txt; printf bad > ${outside} 2>/dev/null; printf 'outside=%s\\n' $?; cat inside.txt; python3 -c 'import socket; s=socket.socket(); s.settimeout(1); print(\"net\", s.connect_ex((\"1.1.1.1\", 80)))'", root, 10_000_000_000)
+            let output = try { std.sys.Process.run(cmd)? } catch {
+                std.sys.Nonzero { output } => output,
+                std.sys.IoError { .. } => {
+                    assert false
+                    return
+                },
+            }
+            assert output.stdout.contains("outside=1")
+            assert output.stdout.contains("ok")
+            assert output.stdout.contains("net 1")
+            assert !std.sys.Fs.exists(outside)?
+            assert std.sys.Fs.read_text(std.path.join(root, "inside.txt"))? == "ok"
+        }
+    }
+}
+
+test "sandbox child environment keeps inherited variables and adds policy overrides" {
+    provide { std.sys.Host } {
+        let entries = sandbox_env(["/tmp/extra".clone()], true)
+        let marker = false
+        let home = false
+        for entry in entries {
+            if entry == "BPI_SANDBOX_READ_ONLY=1" { marker = true }
+            if entry.starts_with("HOME=") { home = true }
+        }
+        assert marker
+        assert home
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf '%s' \"$$BPI_SANDBOX_READ_ONLY\"")
+        cmd.env = .Some(entries)
+        let out = std.sys.Process.run(cmd)?
+        assert out.stdout == "1"
+    }
+}

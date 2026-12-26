@@ -1,0 +1,167 @@
+namespace blood_pi
+
+/// A kernel sandbox policy: reads are allowed, writes only under writable_roots, network denied by default.
+@derive(Eq, Show)
+pub struct SandboxPolicy {
+    workspace: str
+    writable_roots: Vec<str>
+    allow_network: bool
+}
+
+/// Whether this machine has `/usr/bin/sandbox-exec` (macOS Seatbelt).
+pub fn sandbox_available() -> bool needs { std.sys.Fs } {
+    if !std.os.macos() { return false }
+    std.sys.Fs.exists("/usr/bin/sandbox-exec") ?? false
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 { return path.clone() }
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn temp_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    let candidates: Vec<str> = ["/private/tmp", "/tmp"]
+    for c in candidates { roots.push(resolved_path(c)) }
+    if std.sys.Env.var("TMPDIR") is .Some(v) {
+        if v.len() > 0 { roots.push(resolved_path(v.clone())) }
+    }
+    if std.sys.Env.var("TMP") is .Some(v) {
+        if v.len() > 0 { roots.push(resolved_path(v.clone())) }
+    }
+    let uniq: Vec<str> = []
+    for r in roots {
+        if !uniq.contains(r.clone()) { uniq.push(r.clone()) }
+    }
+    uniq
+}
+
+priv fn extra_roots_from_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("BPI_SANDBOX_EXTRA_ROOTS") is .Some(raw) {
+        for part in raw.split(":") {
+            if part.len() > 0 {
+                let r = resolved_path(part)
+                if !out.contains(r.clone()) { out.push(r) }
+            }
+        }
+    }
+    out
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) { v == "1" || v == "true" } else { false }
+}
+
+/// The policy for working in `root`: writable there and in temp directories, no network. A child launched with
+/// `BPI_SANDBOX_READ_ONLY=1` makes the workspace read-only; `BPI_SANDBOX_EXTRA_ROOTS` adds colon-separated roots.
+pub fn sandbox_policy(root: str) -> SandboxPolicy needs { std.sys.Env, std.sys.Fs } {
+    let workspace = resolved_path(root)
+    let roots: Vec<str> = if env_flag("BPI_SANDBOX_READ_ONLY") { [] } else { [workspace.clone()] }
+    for r in temp_roots() { if !roots.contains(r.clone()) { roots.push(r.clone()) } }
+    for r in extra_roots_from_env() { if !roots.contains(r.clone()) { roots.push(r.clone()) } }
+    SandboxPolicy { workspace, writable_roots: roots, allow_network: false }
+}
+
+/// A read-only audit policy: the workspace is readable, only temp directories (and env extra roots) are writable.
+pub fn sandbox_read_only_policy(root: str) -> SandboxPolicy needs { std.sys.Env, std.sys.Fs } {
+    let workspace = resolved_path(root)
+    let roots: Vec<str> = []
+    for r in temp_roots() { if !roots.contains(r.clone()) { roots.push(r.clone()) } }
+    for r in extra_roots_from_env() { if !roots.contains(r.clone()) { roots.push(r.clone()) } }
+    SandboxPolicy { workspace, writable_roots: roots, allow_network: false }
+}
+
+/// Add an extra writable root (for example a shared git metadata directory).
+pub fn sandbox_add_writable(policy: SandboxPolicy, root: str) -> SandboxPolicy needs { std.sys.Fs } {
+    let clean = resolved_path(root)
+    let roots = policy.writable_roots.clone()
+    if !roots.contains(clean.clone()) { roots.push(clean) }
+    SandboxPolicy { workspace: policy.workspace.clone(), writable_roots: roots, allow_network: policy.allow_network }
+}
+
+pub fn sandbox_allow_network(policy: SandboxPolicy, allow: bool) -> SandboxPolicy {
+    SandboxPolicy { workspace: policy.workspace.clone(), writable_roots: policy.writable_roots.clone(), allow_network: allow }
+}
+
+priv fn sbpl_quote(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// The macOS Seatbelt profile for `policy`: reject by default, then allow process, system reads and listed writes.
+pub fn seatbelt_profile(policy: SandboxPolicy) -> str {
+    let out = "(version 1)\n(deny default)\n"
+    out.push("(allow process*)\n")
+    out.push("(allow signal)\n")
+    out.push("(allow sysctl-read)\n")
+    out.push("(allow mach-lookup)\n")
+    out.push("(allow file-read*)\n")
+    out.push("(allow file-ioctl)\n")
+    out.push("(allow file-write*")
+    for root in policy.writable_roots {
+        out.push(" (subpath ${sbpl_quote(root)})")
+    }
+    out.push(" (literal \"/dev/null\"))\n")
+    if policy.allow_network { out.push("(allow network*)\n") }
+    out
+}
+
+/// Wraps `program`/`args` in `sandbox-exec` when `profile` is non-empty; otherwise builds a plain command.
+pub fn wrapped_command_profile(program: str, args: Vec<str>, profile: str) -> std.sys.Command {
+    let cmd = if profile.len() > 0 { std.sys.command("/usr/bin/sandbox-exec") } else { std.sys.command(program.clone()) }
+    if profile.len() > 0 {
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, profile)
+        std.sys.arg(mut cmd, program)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// Builds a command that runs `program` with `args` inside the Seatbelt kernel sandbox when available.
+pub fn wrapped_command(program: str, args: Vec<str>, policy: SandboxPolicy) -> std.sys.Command needs { std.sys.Fs } {
+    let profile = if sandbox_available() { seatbelt_profile(policy) } else { "" }
+    wrapped_command_profile(program, args, profile)
+}
+
+/// Environment entries for a child process: the inherited environment plus optional sandbox policy overrides.
+pub fn sandbox_env(extra_roots: Vec<str>, read_only: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if key == "BPI_SANDBOX_EXTRA_ROOTS" || key == "BPI_SANDBOX_READ_ONLY" { continue }
+        out.push("${key}=${value}")
+    }
+    if extra_roots.len() > 0 {
+        out.push("BPI_SANDBOX_EXTRA_ROOTS=${std.text.join(extra_roots, ":")}")
+    }
+    if read_only { out.push("BPI_SANDBOX_READ_ONLY=1") }
+    out
+}
+
+// A child `bpi run` process is not itself wrapped in Seatbelt: macOS forbids nested sandbox-exec, and the child needs
+// network access for its model calls. Its `bash` tool applies `sandbox_policy(root)` to every command instead.
+/// A sandboxed `bash -c` command for `root`, with cwd and timeout applied.
+pub fn sandboxed_bash(command: str, root: str, timeout_ns: u64) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let policy = sandbox_policy(root)
+    let cmd = wrapped_command("bash", ["-c", command.clone()], policy)
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+/// A sandboxed Python command for `root` (`program` plus `args`), with cwd applied.
+pub fn sandboxed_python(program: str, args: Vec<str>, root: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let policy = sandbox_policy(root)
+    let cmd = wrapped_command(program, args, policy)
+    std.sys.in_dir(mut cmd, root)
+    cmd
+}
+
+/// Returns a copy of `cmd` with an explicit environment snapshot (preserving the inherited entries).
+pub fn command_with_env(cmd: std.sys.Command, env: Vec<str>) -> std.sys.Command {
+    let out = cmd.clone()
+    out.env = .Some(env.clone())
+    out
+}

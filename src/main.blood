@@ -235,10 +235,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 /// Picks the tool host for the context mode and runs one prompt. The interpreter is created
 /// inside the provide that owns it, so its linear child is closed when the run ends.
 priv fn run_with_tools(args: RunArgs, _tok: std.tasks.CancelToken, caps: ModelCaps) -> u8
-    needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    needs { Llm, Grep, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let names = tool_selection(args.tools) ?? all_tool_names()
     if args.context == "repl" {
-        if spawn_repl() is .Some(r) {
+        if spawn_repl(args.root.clone()) is .Some(r) {
             let guard = std.sync.Mutex.new(move r)
             provide { Tools.Console(move guard, true, move names, caps) } {
                 run_once(args)
@@ -326,7 +326,7 @@ priv fn search_cmd(s: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Timed driver for the grep tool: `bpi benchgrep --root DIR -p PATTERN` prints `ms hits`.
-priv fn bench_grep(b: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Grep } {
+priv fn bench_grep(b: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Grep } {
     let payload = std.json.encode(BenchGrepArgs { pattern: b.pattern.clone() })
     let call = ToolCall { id: "c", name: "grep", args: payload }
     let t0 = std.perf.now_ns()
@@ -339,8 +339,8 @@ priv fn bench_grep(b: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
 }
 
 /// Starts the interpreter, or reports why it could not start and answers `None`.
-priv fn spawn_repl() -> Option<Repl> needs { std.sys.Process, std.sys.Stdio } {
-    let r = try { Repl.spawn()? } catch {
+priv fn spawn_repl(root: str) -> Option<Repl> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let r = try { Repl.spawn_at(root.clone())? } catch {
         std.sys.IoError { .. } => {
             emit(Event.Error { message: "bpi: could not start python3" })
             return .None

@@ -99,7 +99,7 @@ pub fn tool_specs_selected(context_repl: bool, names: Vec<str>) -> Vec<ToolSpec>
 }
 
 /// The plain tool host restricted to an allowlist: other calls are refused, not executed.
-pub layer Tools.LocalScoped(move names: Vec<str>, move caps: ModelCaps): Tools needs { std.sys.Fs, std.sys.Process, Grep } {
+pub layer Tools.LocalScoped(move names: Vec<str>, move caps: ModelCaps): Tools needs { std.sys.Fs, std.sys.Process, std.sys.Env, Grep } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         if !names.contains(call.name.clone()) {
             return ToolOutcome { text: "tool ${call.name} is not enabled", ok: false }
@@ -278,12 +278,8 @@ priv fn tool_edit(a: EditArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
     ok_text("edited ${a.path} at byte ${found}")
 }
 
-priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process } {
-    let cmd = std.sys.command("bash")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, a.command)
-    std.sys.in_dir(mut cmd, root)
-    std.sys.timeout(mut cmd, a.timeout_ms * 1_000_000)
+priv fn tool_bash(a: BashArgs, root: str) -> ToolOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cmd = sandboxed_bash(a.command.clone(), root, a.timeout_ms * 1_000_000)
     let output = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return fail_text("could not start bash"),
         std.sys.Nonzero { output } => output,
@@ -335,12 +331,12 @@ priv fn tool_find(a: FindArgs, root: str) -> ToolOutcome needs { std.sys.Fs } {
 }
 
 /// Answers tool calls from the local machine: six tools over `std.sys.Fs`, `std.sys.Process` and `Grep`.
-pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, Grep } fails { ToolError } {
+pub fn local_call(move call: ToolCall, root: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, Grep } fails { ToolError } {
     local_call_with(call, root, default_caps())?
 }
 
 /// Like `local_call`, with the capability limits of the active model (used by `read` for image resizing).
-pub fn local_call_with(move call: ToolCall, root: str, caps: ModelCaps) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, Grep } fails { ToolError } {
+pub fn local_call_with(move call: ToolCall, root: str, caps: ModelCaps) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, Grep } fails { ToolError } {
     if call.name == "read" {
         let a = try { std.json.decode<ReadArgs>(call.args)? } catch { std.json.Bad { .. } => return fail_text("read expects {path}") }
         return tool_read(a, root, caps)
@@ -369,7 +365,7 @@ pub fn local_call_with(move call: ToolCall, root: str, caps: ModelCaps) -> ToolO
 }
 
 /// The plain tool host: the six local tools, no interpreter.
-pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process, Grep } {
+pub layer Tools.Local: Tools needs { std.sys.Fs, std.sys.Process, std.sys.Env, Grep } {
     fn call(move call: ToolCall, root: str) -> ToolOutcome fails { ToolError } {
         local_call(call, root)?
     }
