@@ -54,7 +54,8 @@ calling a model.
   socket; child environment snapshots preserve inherited variables and policy flags.
 - `src/repl_tests.blood`: a sandboxed interpreter writes inside its root and is refused an outside write.
 - `src/subagent_tests.blood`: project scanning, worktree creation/cleanup, non-git read-only policy, subagent command
-  report parsing and parallel result order. A local mock-provider run (`bpi review` and `bpi test-audit --projects`)
+  report parsing and parallel result order; a subagent that ends without a report (including a `max_turns` stop)
+  fails its result with the stop reason. A local mock-provider run (`bpi review` and `bpi test-audit --projects`)
   verified that subagent bash cannot write outside its worktree, leaves the original repo untouched, and cleans up
   its worktree.
 

@@ -142,3 +142,22 @@ test "parallel audit tasks keep target order and report each label" {
         assert results[1].label == "b"
     }
 }
+
+test "an audit subagent that stops without a report is failed with its stop reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bpi-audit-empty")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let script = std.path.join(t.path(), "empty.sh")
+        std.sys.write_text(script.clone(), "#!/bin/sh\nprintf '{\"type\":\"done\",\"turns\":3,\"text\":\"\",\"stop\":\"max_turns\"}\\n'\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script.clone())
+        let _ = try { std.sys.Process.run(chmod)?; true } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+        let target = std.path.join(t.path(), "target")
+        std.sys.Fs.make_dir_all(target.clone())?
+        let task = prepare_audit_task(.Review, target.clone(), test_config(script), 12)
+        let result = run_subagent_task(task)
+        assert !result.ok
+        assert result.text == "subagent stopped at max_turns without a report"
+    }
+}
