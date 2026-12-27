@@ -72,6 +72,9 @@ bpi tui --style 2 --provider deepseek
 
 `--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
 table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty.
+In the TUI, type `/` to see commands as you type. Use `/settings` or `Ctrl-G` to change the
+model and thinking effort for the current session. `Enter` applies changes; `Esc` cancels them.
+
 `bpi setup` stores a default provider and model; `run` and `tui` use them, explicit flags win, and
 Ollama remains the fallback. `--base-url` can point OAuth providers at a local fixture/proxy:
 

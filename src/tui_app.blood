@@ -276,6 +276,11 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
     }
 }
 
+priv fn open_settings(mut s: TuiState) {
+    s.draft = ChatSettings { model: s.settings.model.clone(), effort: s.settings.effort }
+    s.setup = .Some(.Model)
+}
+
 priv fn setup_key(mut s: TuiState, code: u32) -> u8 {
     if code == terminal.KEY_ESCAPE {
         s.setup = .None
@@ -333,8 +338,7 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     return KEY_QUIT
                 }
                 if code == 'g' && s.setup.is_none() {
-                    s.draft = ChatSettings { model: s.settings.model.clone(), effort: s.settings.effort }
-                    s.setup = .Some(.Model)
+                    open_settings(mut s)
                     return KEY_REDRAW
                 }
                 if code == 'u' {
@@ -387,8 +391,14 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 return KEY_REDRAW
             }
             if code == terminal.KEY_ENTER {
-                let text = s.input.trim().clone()
-                if text.len() == 0 || s.busy { return KEY_NONE }
+                let text = s.input.trim()
+                if slash_command(text) is .Some((.Settings, _)) {
+                    s.input = ""
+                    s.caret = 0
+                    open_settings(mut s)
+                    return KEY_REDRAW
+                }
+                if text.is_empty() || s.busy { return KEY_NONE }
                 s.pending = text
                 s.input = ""
                 s.caret = 0
@@ -403,8 +413,9 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
             }
             if code == terminal.KEY_BACKSPACE {
                 if s.caret > 0 {
+                    let caret = s.input.floor_char_boundary(s.caret - 1)
                     s.input = delete_before(s.input, s.caret)
-                    s.caret = s.input.floor_char_boundary(s.caret - 1)
+                    s.caret = caret
                     return KEY_REDRAW
                 }
                 return KEY_NONE
@@ -484,15 +495,42 @@ priv fn parse_event(line: str) -> Option<TuiMsg> fails { std.json.Bad } {
     .None
 }
 
+@derive(Copy)
+priv enum SlashAction { Settings, Audit(AuditKind) }
+
+priv fn slash_commands() -> [(str, SlashAction); 4] {
+    [
+        ("/settings", .Settings),
+        ("/review", .Audit(.Review)),
+        ("/security-audit", .Audit(.Security)),
+        ("/test-audit", .Audit(.Test)),
+    ]
+}
+
+priv fn slash_command(text: str) -> Option<(SlashAction, str)> {
+    if !text.starts_with("/") { return .None }
+    for (name, action) in slash_commands() {
+        if text == name { return .Some((action, "")) }
+        if action is .Audit(_) && text.starts_with(name) && text.byte(name.len()) == 32 {
+            return .Some((action, text[name.len() + 1..].trim()))
+        }
+    }
+    .None
+}
+
+priv fn slash_suggestions(input: str) -> Vec<str> {
+    let matches: Vec<str> = []
+    if input.starts_with("/") {
+        for (name, _action) in slash_commands() {
+            if name.starts_with(input) { matches.push(name.clone()) }
+        }
+    }
+    matches
+}
+
 /// Parses a TUI slash command into an audit kind and its optional args (`/review [path or --flags]`).
 pub fn parse_tui_audit(text: str) -> Option<(AuditKind, str)> {
-    let t = text.trim()
-    if t == "/review" { return .Some((.Review, "")) }
-    if t.starts_with("/review ") { return .Some((.Review, t[8..].trim().clone())) }
-    if t == "/security-audit" { return .Some((.Security, "")) }
-    if t.starts_with("/security-audit ") { return .Some((.Security, t[16..].trim().clone())) }
-    if t == "/test-audit" { return .Some((.Test, "")) }
-    if t.starts_with("/test-audit ") { return .Some((.Test, t[12..].trim().clone())) }
+    if slash_command(text.trim()) is .Some((.Audit(kind), args)) { return .Some((kind, args)) }
     .None
 }
 
@@ -1048,7 +1086,8 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
         return
     }
     let setup = s.setup.is_some()
-    let body = h - (if setup { 8 } else { 5 })
+    let suggestions = if setup { [] } else { slash_suggestions(s.input) }
+    let body = h - (if setup { 8 } else { 5 + suggestions.len() })
     s.view_w = w
     s.view_body = body
     let rule = ""
@@ -1062,14 +1101,19 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
                     if body >= 9 { ember_cell(mut v, !setup && body >= 16 && w >= 36) }
                     v.text("Blood Pi", tui.TextOptions { foreground: p.text, bold: true })
                     if !setup && body >= 3 {
-                        let help = if w >= 72 { "→ Explain  /review /security-audit /test-audit  ^G Setup  ^C Quit" } else if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
+                        let help = if w >= 72 { "→ Explain this project    / Commands    ^G Setup    ^C Quit" } else if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
                         v.text(help, dim)
                     }
                 }
             } else { conversation(s, mut v, p, w, body) }
         }
         v.text(rule, border)
-        if setup { draw_setup(s, mut v, p, w) } else { editor(s, mut v, p, w) }
+        if setup {
+            draw_setup(s, mut v, p, w)
+        } else {
+            editor(s, mut v, p, w)
+            for name in suggestions { v.text("  $name", dim) }
+        }
         v.text(rule, border)
         let session_label = if s.session_name.len() > 0 { s.session_name.clone() } else { "new session" }
         let name_w = session_label.len()
