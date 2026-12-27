@@ -57,6 +57,13 @@ tar -xzf bpi-darwin-arm64.tar.gz
 install bpi-darwin-arm64/bpi ~/.local/bin/bpi
 ```
 
+## Updating an installed binary
+
+`bpi update --check` asks GitHub for the latest release and reports whether it is newer than the
+running version. `bpi update` downloads the archive and its `.sha256` asset, verifies the archive
+with SHA-256, checks that the extracted binary runs, and atomically replaces the resolved running
+executable. It never downgrades. `BPI_UPDATE_RELEASE_URL` can point release metadata at a mirror.
+
 ## Runtime requirements on the target machine
 
 - **Linux x86-64**: x86-64-v3 CPU (AVX2); **Linux arm64**: Armv8.2 with dot product
@@ -64,6 +71,7 @@ install bpi-darwin-arm64/bpi ~/.local/bin/bpi
 - **`bgrep`** on `PATH` (or `BPI_GREP_BIN`) for the `grep` tool: `brew install anomalyco/tap/bgrep`
   on macOS; the binary is not bundled in the archive.
 - **`python3`** only for `--context repl`.
+- **`curl` and `tar`** for `bpi update` (also used by `scripts/install.sh`).
 - Model endpoint: ollama locally or `DEEPSEEK_API_KEY` for DeepSeek; no key is baked into the
   binary. OAuth tokens (`bpi login`) live in `$HOME/.config/bpi/auth/`.
 

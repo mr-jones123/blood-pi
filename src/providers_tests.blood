@@ -9,6 +9,33 @@ test "deepseek is in the provider table with its endpoint, model and key env" {
     assert provider_named("nope") is .None
 }
 
+test "openrouter and glm resolve their documented endpoints, keys and model choices" {
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("OPENROUTER_API_KEY", "sk-or"),
+            ("ZAI_API_KEY", "sk-zai"),
+        ])?)
+    } {
+        let or = resolve_endpoint("openrouter", "", "", "")?
+        assert or.base_url == "https://openrouter.ai/api/v1"
+        assert or.model == "openrouter/auto"
+        assert or.api_key == "sk-or"
+        let glm = resolve_endpoint("glm", "", "", "")?
+        assert glm.base_url == "https://api.z.ai/api/paas/v4"
+        assert glm.model == "glm-5.4"
+        assert glm.api_key == "sk-zai"
+    }
+    assert models_for("deepseek").contains("deepseek-v4-pro")
+    assert models_for("openrouter").contains("z-ai/glm-5.4")
+    assert models_for("glm")[0] == "glm-5.4"
+    assert models_for("unknown").is_empty()
+    let caps = caps_of("glm", "glm-5.4")
+    assert caps.images && caps.reasoning && caps.context_window == 1_000_000
+    assert pricing_of("glm", "glm-5.4").input == 1.4
+    assert pricing_of("openrouter", "z-ai/glm-5.4").output == 4.4
+    assert pricing_of("deepseek", "deepseek-flash").input == 0.3
+}
+
 test "flags override the provider and an empty flag takes the provider's value" {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DEEPSEEK_API_KEY", "sk-test")])?) } {
         let ep = resolve_endpoint("deepseek", "", "", "")?

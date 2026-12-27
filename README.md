@@ -35,6 +35,10 @@ blood build blood_pi.main -o ./bpi
 
 bpi providers                     # the provider table
 
+# Check for or install the latest GitHub release (verifies SHA-256 first)
+bpi update --check
+bpi update
+
 # Interactive chat (also the default: bare `bpi` opens the TUI)
 bpi
 bpi tui
@@ -70,8 +74,8 @@ bpi tui --style 2 --provider deepseek
 ./bpi test-audit --projects /Users/xy/Programming/Self-Projects
 ```
 
-`--provider` chooses the endpoint (`ollama` by default, or `deepseek`; `bpi providers` prints the
-table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty.
+`--provider` chooses the endpoint (`ollama` by default, or `deepseek`, `openrouter`, `glm`,
+`anthropic`, `openai-codex`; `bpi providers` prints the table). `--base-url`, `--model` and `--api-key` override the provider's values when non-empty.
 In the TUI, type `/` for commands or `@` at the start of a word to find a project file.
 Use the arrow keys to select a match, `Tab` to insert it, or `Esc` to close the list.
 Selecting a file inserts its relative path into your draft; it does not send the prompt or attach the file contents.
@@ -85,6 +89,8 @@ Ollama remains the fallback. `--base-url` can point OAuth providers at a local f
 |---|---|---|---|
 | `ollama` | `http://localhost:11434/v1` | `hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0` | none |
 | `deepseek` | `https://api.deepseek.com` | `deepseek-flash` (also `deepseek-v4-pro`) | `DEEPSEEK_API_KEY` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `openrouter/auto` (also `z-ai/glm-5.4`, `deepseek/deepseek-v4.1-flash`) | `OPENROUTER_API_KEY` |
+| `glm` | `https://api.z.ai/api/paas/v4` | `glm-5.4` (also `glm-5.3`, `glm-5.3-flashx`) | `ZAI_API_KEY` |
 | `anthropic` | `https://api.anthropic.com` | `claude-sonnet-5` | `bpi login --provider anthropic` |
 | `openai-codex` | `https://chatgpt.com/backend-api` | `gpt-6.1-sol` | `bpi login --provider openai-codex` |
 
@@ -174,11 +180,12 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | File | Holds |
 |---|---|
 | `package.blood` | name `blood_pi`, entry `blood_pi.main`, `toolchain: "0.0.21"`, deps `http`, `http.tls`, `regex`, `tui`, `image`, `ffi: Ffi { symbols: ["bpi_*"] }`, grants, `test_deps: verify` |
-| `src/main.blood` | `Command { Run, Benchgrep, Search, Login, Setup, Providers, Tui }` CLI, service wiring, `run_cmd`, `run_oauth_provider`, `run_with_tools`, `run_once`, `setup_cmd`, `spawn_repl`, `bench_grep`, `search_cmd` |
+| `src/main.blood` | `Command { Run, Benchgrep, Search, Login, Setup, Review, SecurityAudit, TestAudit, Providers, Update, Tui }` CLI, service wiring, `run_cmd`, `run_oauth_provider`, `run_with_tools`, `run_once`, `setup_cmd`, `update_cmd`, `spawn_repl`, `bench_grep`, `search_cmd` |
 | `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message` (with `ImagePart` on tool results), `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON (image parts as a follow-up `user` message), layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
-| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`, `anthropic`, `openai-codex`), `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
+| `src/update.blood` | `parse_version`/`is_newer`, release JSON asset parsing, SHA-256 verification, atomic executable replacement for `bpi update` |
+| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`, `openrouter`, `glm`, `anthropic`, `openai-codex`), `models_for`, `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
 | `src/anthropic.blood` | Anthropic Messages request JSON, SSE events, layer `Llm.Anthropic` (OAuth Bearer + `anthropic-beta: oauth-2025-04-20`) |
 | `src/codex.blood` | Codex Responses request JSON, SSE events, layer `Llm.Codex` (ChatGPT account header, client version, routing hint) |
 | `src/config.blood` | `BpiConfig`, `load_config`/`save_config`, `effective_choice`, `config_path` |

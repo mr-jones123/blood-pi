@@ -1266,16 +1266,7 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
     let rows: Vec<TuiRow> = if a.demo { demo_rows() } else { [] }
     let root = if a.root == "." { std.sys.cwd() ?? a.root.clone() } else { std.path.normalize(a.root) }
     let models: Vec<str> = [ep.model.clone()]
-    let suggestions = if a.provider == "ollama" {
-        ["qwen3:8b", "llama3.2"]
-    } else if a.provider == "anthropic" {
-        ["claude-sonnet-5", "claude-opus-5"]
-    } else if a.provider == "openai-codex" {
-        ["gpt-6.1-sol", "gpt-5.6-sol"]
-    } else {
-        ["deepseek-flash", "deepseek-v4-pro"]
-    }
-    for id in suggestions {
+    for id in models_for(a.provider) {
         if !models.contains(id) { models.push(id.clone()) }
     }
     let st = TuiState {

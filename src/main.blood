@@ -22,6 +22,8 @@ pub enum Command {
     TestAudit(AuditArgs),
     /// List the model providers bpi knows
     Providers,
+    /// Check for and install the latest bpi release
+    Update(UpdateArgs),
     /// Interactive coding session
     Tui(TuiArgs),
 }
@@ -30,7 +32,7 @@ pub enum Command {
 @derive(cli.Command)
 pub struct TuiArgs {
     /// Provider name (`bpi providers` lists them)
-    @cli.Command(help: "Provider name (ollama, deepseek, anthropic, openai-codex)")
+    @cli.Command(help: "Provider name (ollama, deepseek, openrouter, glm, anthropic, openai-codex)")
     provider: str = "",
     /// Overrides the provider's base URL
     @cli.Command(help: "Overrides the provider's base URL")
@@ -71,7 +73,7 @@ pub struct RunArgs {
     @cli.Command(short: "p", help: "The prompt to send")
     prompt: str = "",
     /// Provider name (`bpi providers` lists them)
-    @cli.Command(help: "Provider name (ollama, deepseek, anthropic, openai-codex); `bpi providers` lists them")
+    @cli.Command(help: "Provider name (ollama, deepseek, openrouter, glm, anthropic, openai-codex); `bpi providers` lists them")
     provider: str = "",
     /// Overrides the provider's base URL
     @cli.Command(help: "Overrides the provider's base URL")
@@ -125,7 +127,7 @@ pub struct AuditArgs {
     @cli.Command(help: "Audit every git project directly under this parent folder")
     projects: str = "",
     /// Provider name (`bpi providers` lists them)
-    @cli.Command(help: "Provider name (ollama, deepseek, anthropic, openai-codex)")
+    @cli.Command(help: "Provider name (ollama, deepseek, openrouter, glm, anthropic, openai-codex)")
     provider: str = "",
     /// Overrides the provider's base URL
     @cli.Command(help: "Overrides the provider's base URL")
@@ -151,6 +153,14 @@ pub struct AuditArgs {
     /// List the projects that would be audited and exit without calling a model
     @cli.Command(help: "List the projects that would be audited and exit without calling a model")
     list: bool = false,
+}
+
+/// Flags for `bpi update`.
+@derive(cli.Command)
+pub struct UpdateArgs {
+    /// Only check whether a newer release exists
+    @cli.Command(help: "Only check whether a newer release exists")
+    check: bool = false,
 }
 
 /// Flags for `bpi login`.
@@ -249,6 +259,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             }
             0
         },
+        .Update(a) => provide { std.sys.Host, std.os.Libc } { update_cmd(a) },
         .Benchgrep(b) => provide { std.sys.Host, std.tasks.PoolTasks, Grep.Bgrep } { bench_grep(b) },
         .Search(s) => provide { std.sys.Host } { search_cmd(s) },
         .Login(l) => provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, std.os.Libc } { oauth_login(l.provider) },
@@ -535,34 +546,72 @@ priv fn read_prompt_line(mut reader: std.io.StdinLineReader) -> str needs { std.
     }
 }
 
+/// `bpi update`: replace this executable with the latest GitHub release when it is newer.
+priv fn update_cmd(a: UpdateArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let platform = match current_platform() {
+        .Some(value) => value,
+        .None => {
+            say_err("bpi: no prebuilt update for this platform (supported: darwin-arm64, linux-x86_64, linux-arm64)")
+            return 1
+        },
+    }
+    let latest = try { fetch_latest_release(platform)? } catch {
+        e => {
+            say_err("bpi: ${e.detail}")
+            return 1
+        },
+    }
+    if !is_newer(latest.tag, CURRENT_VERSION) {
+        std.sys.Stdio.write_out("bpi ${CURRENT_VERSION} is up to date (latest ${latest.tag})\n") ?? ()
+        return 0
+    }
+    if a.check {
+        std.sys.Stdio.write_out("update available: ${latest.tag} (current ${CURRENT_VERSION})\nRun bpi update to install.\n") ?? ()
+        return 0
+    }
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => {
+            say_err("bpi: could not locate the running executable")
+            return 1
+        },
+    }
+    let target = try { std.path.resolve(exe)? } catch {
+        std.sys.IoError { .. } => {
+            say_err("bpi: could not resolve the running executable")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("Updating bpi ${CURRENT_VERSION} -> ${latest.tag}\n") ?? ()
+    let _ = try { install_release(latest, platform, target)?; true } catch {
+        e => {
+            say_err("bpi: ${e.detail}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("Updated bpi to ${latest.tag}. Start a new bpi process to use it.\n") ?? ()
+    0
+}
+
 /// `bpi setup`: pick the default provider and model, logging in first when the provider needs it.
 priv fn setup_cmd() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client } {
     let reader = std.io.StdinLineReader.new(std.io.Options.default())
-    let ids = ["ollama", "deepseek", "anthropic", "openai-codex"]
-    let labels = ["ollama (local, no login)", "deepseek (DEEPSEEK_API_KEY)", "anthropic (Claude Pro/Max, OAuth)", "openai-codex (ChatGPT Plus/Pro, OAuth)"]
+    let ids = ["ollama", "deepseek", "openrouter", "glm", "anthropic", "openai-codex"]
+    let labels = ["ollama (local, no login)", "deepseek (DEEPSEEK_API_KEY)", "openrouter (OPENROUTER_API_KEY)", "glm (ZAI_API_KEY)", "anthropic (Claude Pro/Max, OAuth)", "openai-codex (ChatGPT Plus/Pro, OAuth)"]
     std.sys.Stdio.write_out("\nChoose a provider:\n") ?? ()
     let i: u64 = 0
     while i < ids.len() {
         std.sys.Stdio.write_out("  ${i + 1}. ${labels[i]}\n") ?? ()
         i += 1
     }
-    std.sys.Stdio.write_out("Provider [1-4, default 1]: ") ?? ()
+    std.sys.Stdio.write_out("Provider [1-${ids.len()}, default 1]: ") ?? ()
     let pick_text = read_prompt_line(mut reader)
     let pick: u64 = if pick_text.len() == 0 { 1 } else { std.num.parse_u64(pick_text) ?? 1 }
-    if pick < 1 || pick > 4 {
-        say_err("bpi: choose 1-4")
+    if pick < 1 || pick > ids.len() {
+        say_err("bpi: choose 1-${ids.len()}")
         return 2
     }
     let provider = ids[pick - 1].clone()
-    let models: Vec<str> = if pick == 2 {
-        ["deepseek-flash", "deepseek-v4-pro"]
-    } else if pick == 3 {
-        ["claude-sonnet-5", "claude-opus-5"]
-    } else if pick == 4 {
-        ["gpt-6.1-sol", "gpt-5.6-sol"]
-    } else {
-        ["hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0", "qwen3:8b"]
-    }
+    let models = models_for(provider)
     std.sys.Stdio.write_out("\nModels for ${provider}:\n") ?? ()
     let j: u64 = 0
     while j < models.len() {
