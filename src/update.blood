@@ -1,0 +1,182 @@
+namespace blood_pi
+
+pub const UPDATE_REPO: str = "mr-jones123/blood-pi"
+pub const CURRENT_VERSION: str = "0.1.0"
+
+@derive(Eq, Show)
+pub struct UpdateError {
+    detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    major: u64
+    minor: u64
+    patch: u64
+}
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    tag: str
+    archive_url: str
+    checksum_url: str
+}
+
+pub fn parse_version(text: str) -> Option<Version> {
+    let raw = text.trim()
+    if raw.len() == 0 { return .None }
+    let clean = if raw.starts_with("v") || raw.starts_with("V") { raw[1..].clone() } else { raw.clone() }
+    let parts = clean.split(".")
+    if parts.len() > 3 { return .None }
+    let nums: [u64; 3] = [0, 0, 0]
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.len() == 0 { return .None }
+        let n = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        nums[i] = n
+        i += 1
+    }
+    .Some(Version { major: nums[0], minor: nums[1], patch: nums[2] })
+}
+
+pub fn is_newer(latest: str, current: str) -> bool {
+    match (parse_version(latest), parse_version(current)) {
+        (.Some(l), .Some(c)) => l.major > c.major
+            || (l.major == c.major && l.minor > c.minor)
+            || (l.major == c.major && l.minor == c.minor && l.patch > c.patch),
+        _ => false,
+    }
+}
+
+pub fn platform_from_parts(os_name: str, arch: str) -> Option<str> {
+    if os_name == "Darwin" && arch == "arm64" { return .Some("darwin-arm64") }
+    if os_name == "Linux" && arch == "x86_64" { return .Some("linux-x86_64") }
+    if os_name == "Linux" && (arch == "aarch64" || arch == "arm64") { return .Some("linux-arm64") }
+    .None
+}
+
+pub fn current_platform() -> Option<str> {
+    let arch = std.os.host_arch_raw() ?? return .None
+    let arch_name = match arch {
+        .X86_64 => "x86_64",
+        .Aarch64 => "arm64",
+    }
+    if std.os.macos() { return platform_from_parts("Darwin", arch_name) }
+    if std.os.linux() { return platform_from_parts("Linux", arch_name) }
+    .None
+}
+
+pub fn checksum_digest(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.len() < 64 { return .None }
+    let digest = trimmed[0..64].clone()
+    if !std.enc.is_lower_hex(digest) { return .None }
+    if trimmed.len() > 64 {
+        let sep = trimmed.byte(64)
+        if sep != ' ' && sep != '\t' && sep != '\n' && sep != '\r' { return .None }
+    }
+    .Some(digest)
+}
+
+pub fn parse_release_json(json: str, platform: str) -> Option<ReleaseInfo> {
+    let parsed: Option<ReleaseInfo> = try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(json))
+        let tag = cursor.field("tag_name")?.as_str()?.clone()
+        let assets = cursor.field("assets")?
+        let archive_name = "bpi-${platform}.tar.gz"
+        let checksum_name = "${archive_name}.sha256"
+        let archive: Option<str> = .None
+        let checksum: Option<str> = .None
+        loop {
+            let next = assets.next_elem()?
+            let .Some(item) = next else { break }
+            let name = item.field("name")?.as_str()?.clone()
+            if name == archive_name || name == checksum_name {
+                let url = item.field("browser_download_url")?.as_str()?.clone()
+                if name == archive_name { archive = .Some(url) } else { checksum = .Some(url) }
+            }
+        }
+        if archive is .Some(archive_url) && checksum is .Some(checksum_url) {
+            .Some(ReleaseInfo { tag, archive_url, checksum_url })
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn curl(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command("curl")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 45_000_000_000)
+    try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.trim().len() > 0 { output.stderr.trim().clone() } else { output.stdout.trim().clone() }
+            fail UpdateError { detail: "curl failed: ${detail}" }
+        },
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not run curl; install curl and retry" },
+    }
+}
+
+pub fn fetch_latest_release(platform: str) -> ReleaseInfo needs { std.sys.Process, std.sys.Env } fails { UpdateError } {
+    let url = std.sys.Env.var("BPI_UPDATE_RELEASE_URL") ?? "https://api.github.com/repos/${UPDATE_REPO}/releases/latest"
+    let out = curl(["-fsSL", "--connect-timeout", "10", "--max-time", "30", "-H", "User-Agent: bpi", "-H", "Accept: application/vnd.github+json", url])?
+    if out.stdout.trim().len() == 0 { fail UpdateError { detail: "release check returned an empty response" } }
+    parse_release_json(out.stdout, platform) ?? fail UpdateError { detail: "latest release has no bpi-${platform}.tar.gz archive or checksum" }
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn install_release(info: ReleaseInfo, platform: str, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { UpdateError } {
+    let tmp = std.path.join(std.sys.temp_dir(), "bpi-update-${std.sys.Process.pid()}")
+    cleanup_dir(tmp)
+    try { std.sys.Fs.create_dir_mode(tmp, 0o700)?; true } catch {
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not create update temp directory ${tmp}" },
+    }
+    defer cleanup_dir(tmp)
+    let archive_path = std.path.join(tmp, "bpi-${platform}.tar.gz")
+    let _ = curl(["-fsSL", "--retry", "2", "--connect-timeout", "10", "--max-time", "120", "-H", "User-Agent: bpi", "-o", archive_path.clone(), info.archive_url.clone()])?
+    let checksum_out = curl(["-fsSL", "--connect-timeout", "10", "--max-time", "30", "-H", "User-Agent: bpi", info.checksum_url.clone()])?
+    let expected = checksum_digest(checksum_out.stdout) ?? fail UpdateError { detail: "release checksum file for ${info.tag} is invalid" }
+    let archive_bytes = try { std.sys.Fs.read(archive_path)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not read downloaded archive" },
+    }
+    let actual = std.enc.hex_32(std.crypto.sha256(archive_bytes))
+    if actual != expected { fail UpdateError { detail: "checksum mismatch for ${info.tag}; installed binary was left unchanged" } }
+    let extract = std.sys.command("tar")
+    std.sys.arg(mut extract, "-xzf")
+    std.sys.arg(mut extract, archive_path)
+    std.sys.arg(mut extract, "-C")
+    std.sys.arg(mut extract, tmp)
+    std.sys.arg(mut extract, "bpi-${platform}/bpi")
+    std.sys.timeout(mut extract, 30_000_000_000)
+    let _ = try { std.sys.Process.run(extract)? } catch {
+        std.sys.Nonzero { output } => fail UpdateError { detail: "could not extract release archive: ${output.stderr.trim()}" },
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not run tar; install tar and retry" },
+    }
+    let extracted = std.path.join(tmp, "bpi-${platform}/bpi")
+    let exists = try { std.sys.Fs.exists(extracted)? } catch { std.sys.IoError { .. } => false }
+    if !exists { fail UpdateError { detail: "release archive did not contain bpi-${platform}/bpi" } }
+    let verify = std.sys.command(extracted)
+    std.sys.arg(mut verify, "--version")
+    std.sys.timeout(mut verify, 10_000_000_000)
+    let checked = try { std.sys.Process.run(verify)? } catch {
+        std.sys.Nonzero { .. } => fail UpdateError { detail: "downloaded bpi did not run on this machine" },
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not run downloaded bpi" },
+    }
+    if checked.stdout.trim().len() == 0 { fail UpdateError { detail: "downloaded bpi reported no version" } }
+    let binary = try { std.sys.Fs.read(extracted)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { detail: "could not read extracted bpi binary" },
+    }
+    let _ = try { std.os.replace_file(target, binary, .Synced)?; true } catch {
+        std.os.Errno { .. } => fail UpdateError { detail: "could not replace ${target}; check that its directory is writable" },
+    }
+}
