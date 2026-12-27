@@ -263,3 +263,34 @@ test "selected transcript text is highlighted while it is drawn" {
     assert app.contains("hello")
     assert app.ansi_str().contains("48;2;255;85;85")
 }
+
+test "TUI slash audit commands parse with optional paths and flags" {
+    match parse_tui_audit("/review") {
+        .Some((kind, args)) => { assert kind == .Review; assert args == "" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/review ./project") {
+        .Some((kind, args)) => { assert kind == .Review; assert args == "./project" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/security-audit --projects /tmp/p --out report.md") {
+        .Some((kind, args)) => { assert kind == .Security; assert args == "--projects /tmp/p --out report.md" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/test-audit --keep") {
+        .Some((kind, args)) => { assert kind == .Test; assert args == "--keep" },
+        .None => assert false,
+    }
+    assert parse_tui_audit("/reviewer") is .None
+    assert parse_tui_audit("normal prompt") is .None
+}
+
+test "a TUI audit command parses into a TuiTurn with the audit kind" {
+    let s = TuiState { rows: [], input: "/test-audit --keep", caret: 17, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    let code = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert code == KEY_SUBMIT
+    assert s.pending == "/test-audit --keep"
+    let parsed = parse_tui_audit(s.pending) ?? (.Review, "")
+    let (kind, args) = parsed
+    assert kind == .Test && args == "--keep"
+}

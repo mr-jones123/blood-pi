@@ -28,6 +28,11 @@ bpi security-audit --root ./project --out report.md
 bpi test-audit --projects /Users/xy/Programming/Self-Projects
 ```
 
+In the TUI, type `/review`, `/security-audit` or `/test-audit` in the editor and press Enter. They use
+the current session's provider, model, base URL and API key, default their root to the current folder,
+and accept an optional path (`/review ./project`) or audit flags (`/security-audit --projects ../ --out report.md`).
+The report streams into the transcript through the TUI worker.
+
 `review`, `security-audit` and `test-audit` share `AuditArgs` (`--root`, `--projects`, provider/model flags,
 `--max-turns`, `--timeout-s`, `--out`, `--keep`, `--list`). `--list` prints the discovered targets and exits without
 calling a model.

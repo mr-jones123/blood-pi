@@ -64,6 +64,8 @@ pub struct TuiTurn {
     prompt: str
     model: str
     thinking: str
+    audit: Option<AuditKind> = .None
+    audit_args: str = ""
 }
 
 priv fn thinking(level: u64) -> str {
@@ -445,9 +447,98 @@ priv fn parse_event(line: str) -> Option<TuiMsg> fails { std.json.Bad } {
     .None
 }
 
+/// Parses a TUI slash command into an audit kind and its optional args (`/review [path or --flags]`).
+pub fn parse_tui_audit(text: str) -> Option<(AuditKind, str)> {
+    let t = text.trim()
+    if t == "/review" { return .Some((.Review, "")) }
+    if t.starts_with("/review ") { return .Some((.Review, t[8..].trim().clone())) }
+    if t == "/security-audit" { return .Some((.Security, "")) }
+    if t.starts_with("/security-audit ") { return .Some((.Security, t[16..].trim().clone())) }
+    if t == "/test-audit" { return .Some((.Test, "")) }
+    if t.starts_with("/test-audit ") { return .Some((.Test, t[12..].trim().clone())) }
+    .None
+}
+
+priv fn audit_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in args.trim().split(" ") {
+        if part.len() > 0 { out.push(part.clone()) }
+    }
+    out
+}
+
+/// Runs a TUI audit command (`/review`, `/security-audit`, `/test-audit`) through the sandboxed audit CLI.
+priv fn run_audit_turn(turn: TuiTurn, kind: AuditKind, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
+    needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
+    let cmd = std.sys.command(job.exe)
+    std.sys.arg(mut cmd, audit_kind_name(kind))
+    if job.provider.len() > 0 {
+        std.sys.arg(mut cmd, "--provider")
+        std.sys.arg(mut cmd, job.provider)
+    }
+    if job.base_url.len() > 0 {
+        std.sys.arg(mut cmd, "--base-url")
+        std.sys.arg(mut cmd, job.base_url)
+    }
+    if turn.model.len() > 0 {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, turn.model)
+    }
+    if job.api_key.len() > 0 {
+        std.sys.arg(mut cmd, "--api-key")
+        std.sys.arg(mut cmd, job.api_key)
+    }
+    let extra = audit_args(turn.audit_args)
+    if extra.len() == 0 {
+        std.sys.arg(mut cmd, "--root")
+        std.sys.arg(mut cmd, job.root)
+    } else if extra[0].starts_with("--") {
+        for a in extra { std.sys.arg(mut cmd, a) }
+    } else {
+        std.sys.arg(mut cmd, "--root")
+        for a in extra { std.sys.arg(mut cmd, a) }
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Failed { message: "could not start audit" })
+            let _ = waker.wake()
+            return
+        },
+    }
+    let _ = std.sync.Sink.try_send(inbox, move TuiMsg.TurnStart)
+    let _ = waker.wake()
+    let lines = Lines.new()
+    loop {
+        let line = try { lines.read_from(mut child, 600_000_000_000)? } catch { ReplError { .. } => break }
+        if line.len() == 0 { continue }
+        let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Delta { text: "${line}\n" })
+        let _ = waker.wake()
+    }
+    let output = try { child.close()? } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+    }
+    let ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if ok {
+        let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Done { text: "", turns: 1, stop: "done" })
+    } else if output.stderr.trim().len() > 0 {
+        let message = output.stderr.trim().clone()
+        let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Failed { message })
+    } else {
+        let _ = std.sync.Sink.try_send(inbox, move TuiMsg.Done { text: "", turns: 1, stop: "error" })
+    }
+    let _ = waker.wake()
+}
+
 /// Runs one prompt: spawns `bpi run` and turns its event lines into messages.
 priv fn run_turn(turn: TuiTurn, inbox: std.sync.Sink<TuiMsg>, waker: terminal.Waker, job: TuiJob)
     needs { std.sys.Process, terminal.TermWakeSys, std.os.Libc } {
+    if turn.audit is .Some(kind) {
+        run_audit_turn(turn, kind, inbox, waker, job)
+        return
+    }
     let cmd = std.sys.command(job.exe)
     std.sys.arg(mut cmd, "run")
     std.sys.arg(mut cmd, "--turn-events")
@@ -547,7 +638,15 @@ pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.S
         return .Redraw
     }
     if code == KEY_SUBMIT {
-        let prompt = TuiTurn { prompt: s.pending.clone(), model: s.settings.model.clone(), thinking: thinking(s.settings.effort) }
+        let text = s.pending.clone()
+        let parsed = parse_tui_audit(text)
+        let prompt = match parsed {
+            .Some(pair) => {
+                let (kind, args) = pair
+                TuiTurn { prompt: text, model: s.settings.model.clone(), thinking: thinking(s.settings.effort), audit: .Some(kind), audit_args: args }
+            },
+            .None => TuiTurn { prompt: text, model: s.settings.model.clone(), thinking: thinking(s.settings.effort) },
+        }
         s.pending = ""
         let _ = std.sync.Sink.send(sink, move prompt)
         return .Redraw
@@ -868,7 +967,7 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
                     if body >= 9 { ember_cell(mut v, !setup && body >= 16 && w >= 36) }
                     v.text("Blood Pi", tui.TextOptions { foreground: p.text, bold: true })
                     if !setup && body >= 3 {
-                        let help = if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
+                        let help = if w >= 72 { "→ Explain  /review /security-audit /test-audit  ^G Setup  ^C Quit" } else if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
                         v.text(help, dim)
                     }
                 }

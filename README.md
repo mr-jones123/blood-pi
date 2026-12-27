@@ -288,7 +288,8 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
 
 ## Sandbox and audit commands (see docs/sandbox-and-audits.md)
 
-`bpi review`, `bpi security-audit` and `bpi test-audit` run parallel `bpi run` subagents, each in its own disposable
+`bpi review`, `bpi security-audit` and `bpi test-audit` (and the TUI slash commands `/review`,
+`/security-audit`, `/test-audit`) run parallel `bpi run` subagents, each in its own disposable
 git worktree (or a read-only policy outside git) with one sandbox policy per subagent. Each target's shell commands
 run through `/usr/bin/sandbox-exec` with writes restricted to the worktree/temp/git metadata and network denied; the
 original project is untouched and worktrees are cleaned up after the run. `--projects DIR` audits every main git
@@ -368,7 +369,10 @@ shows the working folder, model and thinking level. `auto` leaves reasoning to t
 accept the same levels via `bpi run --thinking`.
 
 Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` or the wheel scroll, and
-`Ctrl-C` quits when there is no active selection.
+`Ctrl-C` quits when there is no active selection. Type `/review`, `/security-audit` or `/test-audit`
+in the editor to launch sandboxed audit subagents from the TUI: each defaults to the current folder,
+or takes a path (`/review ./project`) or audit flags (`/security-audit --projects ../`), and streams
+its report into the transcript.
 
 How it runs: the TUI process never calls the model itself. A worker task takes prompts from a
 channel and spawns `bpi run --session <file> ... -p <prompt>` (the same binary, through
