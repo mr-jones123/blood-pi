@@ -85,6 +85,8 @@ Ollama remains the fallback. `--base-url` can point OAuth providers at a local f
 |---|---|---|---|
 | `ollama` | `http://localhost:11434/v1` | `hf.co/the-Xy/makora-dreamer-1.7b-GGUF:Q8_0` | none |
 | `deepseek` | `https://api.deepseek.com` | `deepseek-flash` (also `deepseek-v4-pro`) | `DEEPSEEK_API_KEY` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `openrouter/auto` (also `z-ai/glm-5.4`, `deepseek/deepseek-v4.1-flash`) | `OPENROUTER_API_KEY` |
+| `glm` | `https://api.z.ai/api/paas/v4` | `glm-5.4` (also `glm-5.3`, `glm-5.3-flashx`) | `ZAI_API_KEY` |
 | `anthropic` | `https://api.anthropic.com` | `claude-sonnet-5` | `bpi login --provider anthropic` |
 | `openai-codex` | `https://chatgpt.com/backend-api` | `gpt-6.1-sol` | `bpi login --provider openai-codex` |
 
@@ -178,7 +180,7 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/llm.blood` | `ToolCall`, `AssistantMessage`, `Message` (with `ImagePart` on tool results), `ToolSpec`, `ChatRequest`, `LlmError`, `service Llm` |
 | `src/openai.blood` | SSE chunk decoder (`decode_chunk_into`, `Assembler`), request JSON (image parts as a follow-up `user` message), layer `Llm.OpenAi` |
 | `src/transport.blood` | `service Transport`; `Transport.Live` (`pkg/http` stream, cancel token), `Replay`, `Refuse`; sends `Authorization` only when a key is set |
-| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`, `anthropic`, `openai-codex`), `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
+| `src/providers.blood` | `Provider` table (`ollama`, `deepseek`, `openrouter`, `glm`, `anthropic`, `openai-codex`), `models_for`, `provider_named`, `resolve_endpoint`, `provider_lines`, `ModelCaps` + `caps_of`/`default_caps` (capability table) |
 | `src/anthropic.blood` | Anthropic Messages request JSON, SSE events, layer `Llm.Anthropic` (OAuth Bearer + `anthropic-beta: oauth-2025-04-20`) |
 | `src/codex.blood` | Codex Responses request JSON, SSE events, layer `Llm.Codex` (ChatGPT account header, client version, routing hint) |
 | `src/config.blood` | `BpiConfig`, `load_config`/`save_config`, `effective_choice`, `config_path` |

@@ -95,13 +95,15 @@ test "the providers subcommand parses and lists deepseek" {
     let c = cli.parse<Command>(["providers"])?
     assert c is .Providers
     let lines = provider_lines()
-    assert lines.len() == 4
+    assert lines.len() == 6
     assert lines[0].starts_with("ollama  ")
     assert lines[1].contains("deepseek-flash")
     assert lines[1].contains("https://api.deepseek.com")
     assert lines[1].contains("key=DEEPSEEK_API_KEY")
-    assert lines[2].starts_with("anthropic  claude-sonnet-5  https://api.anthropic.com")
-    assert lines[3].starts_with("openai-codex  gpt-6.1-sol  https://chatgpt.com/backend-api")
+    assert lines[2].starts_with("openrouter  openrouter/auto  https://openrouter.ai/api/v1  key=OPENROUTER_API_KEY")
+    assert lines[3].starts_with("glm  glm-5.4  https://api.z.ai/api/paas/v4  key=ZAI_API_KEY")
+    assert lines[4].starts_with("anthropic  claude-sonnet-5  https://api.anthropic.com")
+    assert lines[5].starts_with("openai-codex  gpt-6.1-sol  https://chatgpt.com/backend-api")
 }
 
 test "the setup subcommand parses" {
