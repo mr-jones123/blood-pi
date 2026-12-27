@@ -89,3 +89,15 @@ Exports (symbols allowed by `Ffi { symbols: ["bpi_*"] }` in `package.blood`):
 | `bpi_trimmed_len` | `uint32_t bpi_trimmed_len(const uint8_t*, size_t)` |
 
 Verified from Python ctypes: version 1, tool count 7, `bpi_trimmed_len("  hi  ")` = 2.
+
+## Footer usage and session titles
+
+`OpenAi`, `Anthropic` and `Codex` streams now normalize provider usage into `Usage { input, output,
+cache_read, cache_write }`; `AssistantMessage` carries it and `run_agent` emits a `usage` event per
+model response. `pricing_of(provider, model)` in `src/providers.blood` holds the known per-million
+token rates. The TUI footer accumulates `↑input ↓output RcacheRead CHhit% $cost used/window` and
+shows `model (thinking)`.
+
+On a new `--session`, `run_once` asks the model for a short title from the first prompt and emits a
+`title` event; the title is stored in `<session>.title` and loaded when the TUI or a later run reopens
+that session.

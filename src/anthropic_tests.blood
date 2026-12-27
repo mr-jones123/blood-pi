@@ -90,3 +90,26 @@ test "anthropic stream error and non-2xx fail clearly" {
         assert got == LlmError.Status { code: 401, body: "expired" }
     }
 }
+
+test "anthropic message_start and message_delta report token usage" {
+    let sse = ""
+    sse.push("data: ")
+    sse.push(r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"output_tokens":1,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"message_delta","usage":{"output_tokens":17}}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"message_stop"}"#)
+    sse.push("\n\n")
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Anthropic(AnthropicConfig { base_url: "http://localhost", access: "tok", model: "claude-sonnet-5" }) } {
+        let m = Llm.complete(req, { _d => true })?
+        assert m.text == "hi"
+        assert m.usage.input == 120 && m.usage.output == 17
+        assert m.usage.cache_read == 80 && m.usage.cache_write == 20
+    }
+}

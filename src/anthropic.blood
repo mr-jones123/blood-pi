@@ -172,14 +172,30 @@ priv enum AnthEv {
     Thinking { delta: str }
     Tool { block: u64, id: str, name: str }
     ToolArgs { block: u64, delta: str }
+    Usage(Usage)
     Stop
     Err { message: str }
     Other
 }
 
+priv fn anthropic_usage_of(u: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let input: u64 = if u.get_field("input_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+    let output: u64 = if u.get_field("output_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+    let cache_read: u64 = if u.get_field("cache_read_input_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+    let cache_write: u64 = if u.get_field("cache_creation_input_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+    Usage { input, output, cache_read, cache_write }
+}
+
 priv fn parse_anthropic_event(data: str) -> AnthEv fails { std.json.Bad } {
     let c = std.json.Cursor.new(std.bytes.of_str(data))
     let kind = c.field("type")?.as_str()?
+    if kind == "message_start" {
+        let message = c.field("message")?
+        if message.get_field("usage")? is .Some(u) { return AnthEv.Usage(anthropic_usage_of(u)?) }
+    }
+    if kind == "message_delta" {
+        if c.get_field("usage")? is .Some(u) { return AnthEv.Usage(anthropic_usage_of(u)?) }
+    }
     if kind == "content_block_start" {
         let idx = c.field("index")?.as_u64()?
         let block = c.field("content_block")?
@@ -226,6 +242,7 @@ pub fn on_anthropic_event(data: str, mut st: AnthStream, mut a: Assembler, on_de
             let ti = st.tool_block.lookup(block) ?? 0
             anth_emit(Delta.ToolArgs { index: ti, args: delta }, mut a, on_delta)
         },
+        .Usage(u) => anth_emit(Delta.Usage(u), mut a, on_delta),
         .Stop => anth_emit(Delta.Done, mut a, on_delta),
         .Err { message } => anth_emit(Delta.Error(message), mut a, on_delta),
         .Other => true,

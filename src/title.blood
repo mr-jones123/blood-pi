@@ -1,0 +1,49 @@
+namespace blood_pi
+
+/// The prompt sent to the current model to name a new session from its first request.
+pub fn title_prompt(prompt: str) -> str {
+    let ended = prompt.len()
+    let clipped = if ended > 4000 { prompt[0..prompt.floor_char_boundary(4000)].clone() } else { prompt.clone() }
+    "Create a concise 2-5 word title for a coding session from this first user request. Reply with only the title, in sentence case, with no quotes, label, or trailing punctuation.\n\nRequest:\n${clipped}"
+}
+
+/// Cleans a model-generated title: first non-empty line, no surrounding quotes, bounded length.
+pub fn clean_session_title(raw: str) -> str {
+    let line = ""
+    for candidate in raw.lines() {
+        let text = candidate.trim()
+        if text.len() > 0 {
+            line = text.clone()
+            break
+        }
+    }
+    if line.len() == 0 { return "" }
+    if line.starts_with("Session title:") { line = line[14..].trim().clone() }
+    if line.starts_with("Title:") { line = line[6..].trim().clone() }
+    if line.len() >= 2 {
+        let first = line.byte(0)
+        let last = line.byte(line.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            line = line[1..line.len() - 1].trim().clone()
+        }
+    }
+    if line.ends_with(".") { line = line[0..line.len() - 1].trim().clone() }
+    if line.len() == 0 { return "" }
+    let clipped = if line.len() > 60 { line[0..line.floor_char_boundary(60)].trim().clone() } else { line }
+    clipped
+}
+
+/// Asks the session's model for a short session name; None when the call fails or returns nothing usable.
+pub fn generate_session_title(prompt: str) -> Option<str> needs { Llm } {
+    let req = ChatRequest {
+        messages: [Message.User { text: title_prompt(prompt) }],
+        tools: [],
+    }
+    let reply = try { Llm.complete(req, { _d => true })? } catch {
+        LlmError.Transport { .. } => return .None,
+        LlmError.Status { .. } => return .None,
+        LlmError.Api { .. } => return .None,
+    }
+    let name = clean_session_title(reply.text)
+    if name.len() == 0 { .None } else { .Some(name) }
+}

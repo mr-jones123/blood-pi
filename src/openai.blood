@@ -8,6 +8,7 @@ pub enum Delta {
     ToolStart { index: u64, id: str, name: str }
     ToolArgs { index: u64, args: str }
     Finish(str)
+    Usage(Usage)
     Error(str)
     Done
 }
@@ -41,6 +42,22 @@ pub fn decode_chunk_into(data: [u8], mut out: Vec<Delta>) fails { std.json.Bad }
     if root.get_field("error")? is .Some(err) {
         out.push(Delta.Error(std.text.from_utf8_lossy(err.raw()?)))
         return
+    }
+    if root.get_field("usage")? is .Some(u) {
+        let prompt_tokens: u64 = if u.get_field("prompt_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+        let output: u64 = if u.get_field("completion_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+        let cached: u64 = if u.get_field("cached_tokens")? is .Some(v) { v.as_u64()? } else if u.get_field("prompt_cache_hit_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+        let cache_read = cached
+        let cache_write: u64 = 0
+        if u.get_field("prompt_tokens_details")? is .Some(d) {
+            if d.get_field("cached_tokens")? is .Some(v) {
+                let n = v.as_u64()?
+                if cache_read == 0 { cache_read = n }
+            }
+            if d.get_field("cache_write_tokens")? is .Some(v) { cache_write = v.as_u64()? }
+        }
+        let input = if prompt_tokens > cache_read + cache_write { prompt_tokens - cache_read - cache_write } else { 0 }
+        out.push(Delta.Usage(Usage { input, output, cache_read, cache_write }))
     }
     let .Some(choices) = root.get_field("choices")? else { return }
     let choices_it = choices
@@ -93,10 +110,20 @@ pub struct Assembler {
     text: str
     calls: Vec<ToolCall>
     api_error: Option<str>
+    usage: Usage
 }
 
 pub fn Assembler.new() -> Assembler {
-    Assembler { text: "", calls: [], api_error: .None }
+    Assembler { text: "", calls: [], api_error: .None, usage: Usage {} }
+}
+
+priv fn merge_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: if b.input > 0 { b.input } else { a.input },
+        output: if b.output > 0 { b.output } else { a.output },
+        cache_read: if b.cache_read > 0 { b.cache_read } else { a.cache_read },
+        cache_write: if b.cache_write > 0 { b.cache_write } else { a.cache_write },
+    }
 }
 
 /// The error object the stream sent instead of a message, if any.
@@ -128,6 +155,7 @@ pub fn Assembler.push(mut a: Assembler, move d: Delta) {
             a.calls[i].args.push(args)
         }
         .Reasoning(_) => (),
+        .Usage(u) => a.usage = merge_usage(a.usage, u),
         .Error(detail) => a.api_error = .Some(detail),
         .Finish(_) => (),
         .Done => (),
@@ -135,7 +163,7 @@ pub fn Assembler.push(mut a: Assembler, move d: Delta) {
 }
 
 pub fn Assembler.finish(move a: Assembler) -> AssistantMessage {
-    AssistantMessage { text: a.text, tool_calls: a.calls }
+    AssistantMessage { text: a.text, tool_calls: a.calls, usage: a.usage }
 }
 
 /// Decode throughput on one small text chunk into a reused buffer.
@@ -221,6 +249,11 @@ priv struct WireImageMessage {
 }
 
 @derive(std.Json)
+priv struct StreamOptions {
+    include_usage: bool
+}
+
+@derive(std.Json)
 priv struct WireRequest {
     model: str
     @std.Json(raw)
@@ -232,6 +265,8 @@ priv struct WireRequest {
     reasoning_effort: Option<str> = .None
     @std.Json(omit_empty: true)
     max_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    stream_options: Option<StreamOptions> = .None
 }
 
 priv fn wire_message(m: Message) -> WireMessage {
@@ -297,6 +332,7 @@ pub fn request_json(config: OpenAiConfig, req: ChatRequest) -> str {
         stream: true,
         reasoning_effort: if config.thinking == "auto" { .None } else { .Some(config.thinking.clone()) },
         max_tokens: config.max_tokens,
+        stream_options: .Some(StreamOptions { include_usage: true }),
     }
     std.json.encode(wire)
 }

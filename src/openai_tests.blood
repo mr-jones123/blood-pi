@@ -159,3 +159,15 @@ test "tool result images ride as a follow-up user image_url message" {
     let req2 = ChatRequest { messages: [Message.ToolResult { call_id: "c1", name: "read", text: "plain" }], tools: [] }
     assert !request_json(cfg, req2).contains("image_url")
 }
+
+test "openai usage chunks normalize cached tokens and output" {
+    let raw = r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":400}}}"#
+    let ds = decode_chunk(std.bytes.of_str(raw))?
+    assert ds.len() == 1
+    match ds[0] {
+        .Usage(u) => {
+            assert u.input == 600 && u.output == 50 && u.cache_read == 400 && u.cache_write == 0
+        },
+        _ => assert false,
+    }
+}

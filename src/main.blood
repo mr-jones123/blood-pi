@@ -408,6 +408,7 @@ priv fn run_once(args: RunArgs) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys
             return 1
         },
     }
+    let first_prompt = if args.session.len() > 0 && messages.len() == 0 && args.prompt.len() > 0 { args.prompt.clone() } else { "" }
     if args.prompt.len() > 0 {
         messages.push(Message.User { text: args.prompt.clone() })
     }
@@ -423,6 +424,12 @@ priv fn run_once(args: RunArgs) -> u8 needs { Llm, Tools, std.sys.Stdio, std.sys
             emit(Event.Error { message: llm_error_text(e) })
             return 1
         },
+    }
+    if first_prompt.len() > 0 {
+        if generate_session_title(first_prompt) is .Some(name) {
+            emit(Event.Title { name: name.clone() })
+            save_session_title(args.session.clone(), name)
+        }
     }
     if args.session.len() > 0 {
         try { save_session(args.session, messages)? } catch {

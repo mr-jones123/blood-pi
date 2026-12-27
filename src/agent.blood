@@ -27,6 +27,14 @@ pub fn run_agent(
         let _ = on_event(Event.TurnStart)
         let req = ChatRequest { messages: messages.clone(), tools: tools.clone() }
         let msg = Llm.complete(req, { d => on_delta(d, on_event) })?
+        if msg.usage.input + msg.usage.output + msg.usage.cache_read + msg.usage.cache_write > 0 {
+            let _ = on_event(Event.Usage {
+                input: msg.usage.input,
+                output: msg.usage.output,
+                cache_read: msg.usage.cache_read,
+                cache_write: msg.usage.cache_write,
+            })
+        }
         messages.push(Message.Assistant { message: msg.clone() })
         if msg.tool_calls.len() == 0 {
             let _ = on_event(Event.Done { turns: turn, text: msg.text.clone(), stop: "done" })

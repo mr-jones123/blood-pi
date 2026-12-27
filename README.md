@@ -188,7 +188,8 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/capi.blood` | `@export` C-ABI functions (`bpi_capi_version`, `bpi_tool_count`, `bpi_trimmed_len`) |
 | `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, loopback callback + state check, paste fallback, token bodies/parsing, 0600 token store, refresh/`ensure_access` |
 | `src/events.blood` | `Event` enum, `event_line` |
-| `src/session.blood` | `load_session`, `save_session` |
+| `src/session.blood` | `load_session`, `save_session`, title sidecar `load_session_title`/`save_session_title` |
+| `src/title.blood` | model-generated session titles: `title_prompt`, `clean_session_title`, `generate_session_title` |
 | `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console(repl, context_repl, names, caps)` |
 | `src/*_tests.blood` | tests beside the code they cover; `src/main_tests.blood` tests the CLI parse |
 | `docs/research/` | measurements and deviations (links below) |

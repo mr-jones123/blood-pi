@@ -102,6 +102,14 @@ pub struct TuiState {
     selecting: bool = false
     view_w: u64 = 0
     view_body: u64 = 0
+    session_name: str = ""
+    usage_input: u64 = 0
+    usage_output: u64 = 0
+    usage_cache_read: u64 = 0
+    usage_cache_write: u64 = 0
+    usage_cost: f64 = 0.0
+    context_tokens: u64 = 0
+    context_window: u64 = 0
 }
 
 /// Messages from the worker task into the UI.
@@ -111,6 +119,8 @@ pub enum TuiMsg {
     Thought { text: str }
     Call { name: str, args: str }
     Result { name: str, text: str, ok: bool }
+    Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 }
+    Title { name: str }
     Done { text: str, turns: u64, stop: str }
     Failed { message: str }
 }
@@ -234,6 +244,22 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
             append_row(mut s, if ok { 4 } else { 5 }, "${mark} ${name}: ${clip_chars(first_line(text), 140)}")
             .Redraw
         }
+        .Usage { input, output, cache_read, cache_write } => {
+            s.usage_input += input
+            s.usage_output += output
+            s.usage_cache_read += cache_read
+            s.usage_cache_write += cache_write
+            s.context_tokens = input + cache_read + cache_write + output
+            let price = pricing_of(s.provider.clone(), s.settings.model.clone())
+            s.usage_cost += (input.to_f64() * price.input + output.to_f64() * price.output + cache_read.to_f64() * price.cache_read + cache_write.to_f64() * price.cache_write) / 1_000_000.0
+            let window = caps_of(s.provider.clone(), s.settings.model.clone()).context_window
+            if window > 0 { s.context_window = window }
+            .Redraw
+        }
+        .Title { name } => {
+            s.session_name = name
+            .Redraw
+        }
         .Done { text, turns, stop } => {
             s.busy = false
             s.turns = turns
@@ -256,7 +282,9 @@ priv fn setup_key(mut s: TuiState, code: u32) -> u8 {
     } else if code == terminal.KEY_ENTER {
         let model = s.draft.model.trim()
         if model.is_empty() || model.starts_with("-") { return KEY_NONE }
-        s.settings = ChatSettings { model, effort: s.draft.effort }
+        let window = caps_of(s.provider, model).context_window
+        s.settings = ChatSettings { model: model.clone(), effort: s.draft.effort }
+        s.context_window = window
         s.setup = .None
     } else if code == terminal.KEY_TAB || code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         s.setup = if s.setup is .Some(.Model) { .Some(.Thinking) } else { .Some(.Model) }
@@ -436,6 +464,15 @@ priv fn parse_event(line: str) -> Option<TuiMsg> fails { std.json.Bad } {
             ok: c.field("ok")?.as_bool()?,
         })
     }
+    if kind == "usage" {
+        return .Some(.Usage {
+            input: c.field("input")?.as_u64()?,
+            output: c.field("output")?.as_u64()?,
+            cache_read: c.field("cache_read")?.as_u64()?,
+            cache_write: c.field("cache_write")?.as_u64()?,
+        })
+    }
+    if kind == "title" { return .Some(.Title { name: c.field("name")?.as_str()? }) }
     if kind == "done" {
         return .Some(.Done {
             text: c.field("text")?.as_str()?,
@@ -944,6 +981,64 @@ priv fn editor(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64) {
     }
 }
 
+/// Compact token counts for the footer: 2.8M, 711k, 370M.
+pub fn format_token_count(n: u64) -> str {
+    let out = ""
+    if n < 1_000 {
+        out.push("${n}")
+    } else if n < 1_000_000 {
+        if n < 10_000 {
+            let tenths = (n * 10 + 500) / 1_000
+            if tenths % 10 == 0 { out.push("${tenths / 10}") } else { out.push("${tenths / 10}.${tenths % 10}") }
+            out.push("k")
+        } else {
+            out.push("${(n + 500) / 1_000}k")
+        }
+    } else if n < 1_000_000_000 {
+        if n < 10_000_000 {
+            let tenths = (n * 10 + 500_000) / 1_000_000
+            if tenths % 10 == 0 { out.push("${tenths / 10}") } else { out.push("${tenths / 10}.${tenths % 10}") }
+            out.push("M")
+        } else {
+            out.push("${(n + 500_000) / 1_000_000}M")
+        }
+    } else {
+        let tenths = (n * 10 + 500_000_000) / 1_000_000_000
+        if tenths % 10 == 0 { out.push("${tenths / 10}") } else { out.push("${tenths / 10}.${tenths % 10}") }
+        out.push("B")
+    }
+    out
+}
+
+/// Context-window sizes in the footer: 1.0M, 200k.
+pub fn format_window_count(n: u64) -> str {
+    if n >= 1_000_000 {
+        let tenths = (n * 10 + 500_000) / 1_000_000
+        "${tenths / 10}.${tenths % 10}M"
+    } else if n >= 1_000 {
+        "${(n + 500) / 1_000}k"
+    } else {
+        "${n}"
+    }
+}
+
+fn percent_tenths(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    (part * 1000 + whole / 2) / whole
+}
+
+/// The footer statistics: input, output, cache reads, cache hit rate, cost and context usage.
+pub fn footer_stats(s: TuiState) -> str {
+    let cache_total = s.usage_input + s.usage_cache_read + s.usage_cache_write
+    let hit = percent_tenths(s.usage_cache_read, cache_total)
+    let context = percent_tenths(s.context_tokens, s.context_window)
+    let window = if s.context_window > 0 { format_window_count(s.context_window) } else { "?" }
+    let out = "↑${format_token_count(s.usage_input)} ↓${format_token_count(s.usage_output)} R${format_token_count(s.usage_cache_read)} CH${hit / 10}.${hit % 10}% $"
+    std.text.push_f64(mut out, s.usage_cost, 3)
+    out.push(" ${context / 10}.${context % 10}%/${window}")
+    out
+}
+
 pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
     let p = palette_of(s.style)
     let w = v.width().to_u64()
@@ -976,14 +1071,32 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
         v.text(rule, border)
         if setup { draw_setup(s, mut v, p, w) } else { editor(s, mut v, p, w) }
         v.text(rule, border)
-        v.text_untrusted(ui.tokens.fit(s.folder, w, .Left), dim)
+        let session_label = if s.session_name.len() > 0 { s.session_name.clone() } else { "new session" }
+        let name_w = session_label.len()
+        if w > name_w + 8 {
+            v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                v.text_untrusted(ui.tokens.fit(s.folder, w - name_w - 2, .Left), dim)
+                v.spacer(.Fill, .fixed(1))
+                v.text_untrusted(ui.tokens.fit(session_label, name_w, .Left), tui.TextOptions { foreground: p.bright, bold: true })
+            }
+        } else {
+            v.text_untrusted(ui.tokens.fit(s.folder, w, .Left), dim)
+        }
         v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
             let info = if s.status == "error" { "error" } else if s.busy { "● ${s.status}" } else if s.scroll > 0 { "↑ scroll" } else if s.turns == 0 { "^G setup" } else { "${s.turns} turns" }
             let left = if w >= 62 { 18 } else { 8 }
+            let model_text = "${s.settings.model} (${thinking(s.settings.effort)})"
+            let model_w = model_text.len()
+            let max_model = if w > left + 2 { w - left - 2 } else { 8 }
+            let shown_model_w = if model_w < max_model { model_w } else { max_model }
+            let stats = footer_stats(s)
+            let spare = if w > left + shown_model_w + 2 { w - left - shown_model_w - 2 } else { 0 }
             v.text(ui.tokens.fit(info, left, .Right), tui.TextOptions { foreground: if s.busy { p.bright } else { p.dim } })
+            if spare >= 8 {
+                v.text_untrusted(ui.tokens.fit(stats, spare, .Left), dim)
+            }
             v.spacer(.Fill, .fixed(1))
-            v.text_untrusted(ui.tokens.fit(s.settings.model, w - left - 1 - 3 - thinking(s.settings.effort).len(), .Left), tui.TextOptions { foreground: p.text })
-            v.text(" • ${thinking(s.settings.effort)}", dim)
+            v.text_untrusted(ui.tokens.fit(model_text, shown_model_w, .Left), tui.TextOptions { foreground: p.text })
         }
     }
 }
@@ -1001,7 +1114,7 @@ pub fn demo_rows() -> Vec<TuiRow> {
 
 /// The TUI event loop: worker task + `tui.run`, in one scope.
 pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
-    needs { std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
     let exe = try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bpi: cannot find my own binary")
@@ -1050,6 +1163,8 @@ pub fn run_tui(a: TuiArgs, ep: Endpoint) -> u8
         settings: ChatSettings { model: ep.model.clone() },
         models,
         pending: "",
+        session_name: load_session_title(session),
+        context_window: caps_of(a.provider, ep.model).context_window,
     }
     let config = tui.RunConfig { title: "bpi" }
     let rt = tui.Runtime.new<TuiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
