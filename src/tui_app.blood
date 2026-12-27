@@ -97,6 +97,9 @@ pub struct TuiState {
     draft: ChatSettings = ChatSettings { model: "" }
     models: Vec<str> = []
     pending: str
+    pub files: Option<Vec<str>> = .None
+    priv completion_index: u64 = 0
+    priv completion_dismissed: bool = false
     select_anchor: Option<TextPoint> = .None
     select_focus: Option<TextPoint> = .None
     selecting: bool = false
@@ -188,6 +191,8 @@ priv fn sanitize_paste(raw: str) -> str {
 pub fn tui_paste(mut s: TuiState, raw: str) -> u8 {
     let clean = sanitize_paste(raw)
     if clean.len() == 0 { return KEY_NONE }
+    s.completion_index = 0
+    s.completion_dismissed = false
     if s.setup is .Some(.Model) {
         s.draft.model.push(clean)
         return KEY_REDRAW
@@ -315,8 +320,39 @@ priv fn setup_key(mut s: TuiState, code: u32) -> u8 {
     KEY_REDRAW
 }
 
-/// Handles one terminal event: line editing, submit on Enter, scroll, quit on Ctrl-C.
 pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
+    if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE && s.setup.is_none() {
+        if mods == 0 && (code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_TAB || code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE) {
+            if completion_menu(s) is .Some(menu) {
+                let count = menu.items.len()
+                let index = s.completion_index % count
+                if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+                    s.completion_index = (index + (if code == terminal.KEY_UP { count - 1 } else { 1 })) % count
+                    return KEY_REDRAW
+                }
+                if code == terminal.KEY_ESCAPE {
+                    s.completion_dismissed = true
+                    return KEY_REDRAW
+                }
+                let item = menu.items[index]
+                if code == terminal.KEY_TAB || menu.query.kind is .File || item.value != s.input.trim() {
+                    let (text, caret) = completion_insert(s.input, menu.query, item.value)
+                    s.input = text
+                    s.caret = caret
+                    s.completion_index = 0
+                    return KEY_REDRAW
+                }
+            }
+        }
+        if code != terminal.KEY_ESCAPE {
+            s.completion_dismissed = false
+            s.completion_index = 0
+        }
+    }
+    editor_key(mut s, ev)
+}
+
+priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return KEY_NONE }
@@ -384,11 +420,6 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     return KEY_REDRAW
                 }
                 return KEY_NONE
-            }
-            if code == terminal.KEY_TAB && mods == 0 {
-                s.style = if s.style == 3 { 1 } else { s.style + 1 }
-                s.scroll = 0
-                return KEY_REDRAW
             }
             if code == terminal.KEY_ENTER {
                 let text = s.input.trim()
@@ -518,14 +549,45 @@ priv fn slash_command(text: str) -> Option<(SlashAction, str)> {
     .None
 }
 
-priv fn slash_suggestions(input: str) -> Vec<str> {
-    let matches: Vec<str> = []
-    if input.starts_with("/") {
-        for (name, _action) in slash_commands() {
-            if name.starts_with(input) { matches.push(name.clone()) }
+priv struct CompletionItem {
+    priv value: str
+    priv label: str
+    priv description: str = ""
+}
+
+priv struct CompletionMenu {
+    priv query: CompletionQuery
+    priv items: Vec<CompletionItem>
+}
+
+priv fn completion_menu(s: TuiState) -> Option<CompletionMenu> {
+    if s.setup.is_some() || s.completion_dismissed { return .None }
+    let .Some(query) = completion_query(s.input, s.caret) else { return .None }
+    let items: Vec<CompletionItem> = []
+    if query.kind is .Command {
+        for (name, action) in slash_commands() {
+            if name.starts_with(query.filter) {
+                let description = match action {
+                    .Settings => "Open session settings",
+                    .Audit(.Review) => "Review code changes",
+                    .Audit(.Security) => "Run a security audit",
+                    .Audit(.Test) => "Review test coverage",
+                }
+                items.push(CompletionItem { value: name.clone(), label: name.clone(), description })
+            }
+        }
+    } else if s.files is .Some(files) {
+        for path in files {
+            if !path.contains(query.filter) { continue }
+            let value = if path.contains(" ") || path.contains("\"") || path.contains("\\") {
+                std.json.encode(path)
+            } else { path.clone() }
+            items.push(CompletionItem { value, label: path.clone() })
+            if items.len() == 4 { break }
         }
     }
-    matches
+    if items.is_empty() { return .None }
+    .Some(CompletionMenu { query, items })
 }
 
 /// Parses a TUI slash command into an audit kind and its optional args (`/review [path or --flags]`).
@@ -683,8 +745,18 @@ priv fn copy_clipboard(text: str) needs { std.sys.Stdio, std.sys.Process } {
     let _ = result
 }
 
+priv fn load_completion_files(mut s: TuiState) needs { std.sys.Fs } {
+    if s.setup.is_some() || s.files.is_some() { return }
+    if completion_query(s.input, s.caret) is .Some(query) && query.kind is .File {
+        let paths: Vec<str> = []
+        list_files(s.folder, "", mut paths)
+        paths.sort()
+        s.files = .Some([path.clone() for path in paths if !terminal.has_term_hazard(path)])
+    }
+}
+
 /// Sends the pending prompt to the worker when `tui_key` asked for a submit.
-pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<TuiTurn>) -> tui.Action needs { std.sys.Stdio, std.sys.Process } {
+pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<TuiTurn>) -> tui.Action needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
     match ev {
         .Paste { span } => {
             let off = span.off.to_u64()
@@ -692,7 +764,10 @@ pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.S
             if off <= rx.len() && slen <= rx.len() - off {
                 let raw = std.text.from_utf8_lossy(rx[off..off + slen])
                 let pasted = tui_paste(mut s, raw)
-                if pasted == KEY_REDRAW { return .Redraw }
+                if pasted == KEY_REDRAW {
+                    load_completion_files(mut s)
+                    return .Redraw
+                }
             }
             return .None
         },
@@ -727,7 +802,10 @@ pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.S
         return .Redraw
     }
     if code == KEY_QUIT { return .Quit }
-    if code == KEY_REDRAW { return .Redraw }
+    if code == KEY_REDRAW {
+        load_completion_files(mut s)
+        return .Redraw
+    }
     .None
 }
 
@@ -1086,7 +1164,7 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
         return
     }
     let setup = s.setup.is_some()
-    let suggestions = if setup { [] } else { slash_suggestions(s.input) }
+    let suggestions = if completion_menu(s) is .Some(menu) { menu.items } else { [] }
     let body = h - (if setup { 8 } else { 5 + suggestions.len() })
     s.view_w = w
     s.view_body = body
@@ -1101,7 +1179,7 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
                     if body >= 9 { ember_cell(mut v, !setup && body >= 16 && w >= 36) }
                     v.text("Blood Pi", tui.TextOptions { foreground: p.text, bold: true })
                     if !setup && body >= 3 {
-                        let help = if w >= 72 { "→ Explain this project    / Commands    ^G Setup    ^C Quit" } else if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
+                        let help = if w >= 72 { "→ Explain this project    / Commands    @ Files    ^G Setup" } else if w >= 50 { "→ Explain this project    ^G Setup    ^C Quit" } else { "→ Explain this project" }
                         v.text(help, dim)
                     }
                 }
@@ -1112,7 +1190,15 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
             draw_setup(s, mut v, p, w)
         } else {
             editor(s, mut v, p, w)
-            for name in suggestions { v.text("  $name", dim) }
+            for i in 0..suggestions.len() {
+                let item = suggestions[i]
+                let selected = i == s.completion_index % suggestions.len()
+                let marker = if selected { "›" } else { " " }
+                let label = if w >= 56 && !item.description.is_empty() { "$marker ${item.label}  ${item.description}" } else { "$marker ${item.label}" }
+                v.text_untrusted(ui.tokens.fit(label, w, .Left), if selected {
+                    tui.TextOptions { foreground: p.bright, background: p.panel, bold: true, width: .Fill }
+                } else { dim })
+            }
         }
         v.text(rule, border)
         let session_label = if s.session_name.len() > 0 { s.session_name.clone() } else { "new session" }

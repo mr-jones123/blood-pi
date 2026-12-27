@@ -1,0 +1,42 @@
+namespace blood_pi
+
+@derive(Copy)
+priv enum CompletionKind { Command, File }
+
+priv struct CompletionQuery {
+    priv kind: CompletionKind
+    priv start: u64
+    priv end: u64
+    priv filter: str
+}
+
+priv fn completion_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn completion_query(input: str, caret: u64) -> Option<CompletionQuery> {
+    if caret == 0 || caret > input.len() || !input.is_char_boundary(caret) { return .None }
+    let start = caret
+    while start > 0 && !completion_space(input.byte(start - 1)) { start -= 1 }
+    if start == caret { return .None }
+    let kind = if input.byte(start) == '@' {
+        CompletionKind.File
+    } else if input.byte(start) == '/' && start == 0 && caret == input.len() {
+        CompletionKind.Command
+    } else {
+        return .None
+    }
+    let end = caret
+    while end < input.len() && !completion_space(input.byte(end)) { end += 1 }
+    let filter_start = if kind is .File { start + 1 } else { start }
+    .Some(CompletionQuery { kind, start, end, filter: input[filter_start..caret].clone() })
+}
+
+priv fn completion_insert(input: str, query: CompletionQuery, value: str) -> (str, u64) {
+    let text = input[0..query.start].clone()
+    text.push(value)
+    if query.end == input.len() { text.push(" ") }
+    let caret = text.len()
+    text.push(input[query.end..].clone())
+    (text, caret)
+}
