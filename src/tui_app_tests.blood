@@ -160,6 +160,58 @@ test "ember welcome fits the red cell above the prompt at both sizes" {
     assert app.contains("Explain this project")
 }
 
+test "slash suggestions follow input on the minimum terminal size" {
+    let app = tui.TestApp.new<TuiMsg>(26, 9)
+    let s = tui_test_state(1)
+    s.input = "/"
+    s.caret = s.input.len()
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.contains("/settings") && app.contains("/review")
+    assert app.contains("/security-audit") && app.contains("/test-audit")
+    s.input = "/se"
+    s.caret = s.input.len()
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.contains("/settings") && app.contains("/security-audit") && !app.contains("/review")
+    for text in ["/review src", "/unknown", "show /settings"] {
+        s.input = text.clone()
+        s.caret = s.input.len()
+        app.draw { mut v => draw_tui(mut s, mut v) }
+        assert !app.contains("/security-audit") && !app.contains("/test-audit")
+    }
+}
+
+test "settings slash command opens the local panel instead of submitting a turn" {
+    for busy in [false, true] {
+        let s = tui_test_state(1)
+        s.busy = busy
+        s.input = "/settings"
+        s.caret = s.input.len()
+        let rows = s.rows.len()
+        press_setup(mut s, terminal.KEY_ENTER, 0)
+        assert s.setup is .Some(.Model)
+        assert s.draft.model == "test-model"
+        assert s.input.is_empty() && s.caret == 0 && s.pending.is_empty()
+        assert s.rows.len() == rows && s.busy == busy
+        press_setup(mut s, terminal.KEY_ESCAPE, 0)
+        assert s.setup.is_none()
+    }
+}
+
+test "backspace preserves the caret before the suffix across UTF-8 widths" {
+    for head in ["", "前"] {
+        for deleted in ["x", "é", "中", "😀"] {
+            for tail in ["", "a", "é", "中", "😀"] {
+                let s = tui_test_state(1)
+                s.input = "$head$deleted$tail"
+                s.caret = head.len() + deleted.len()
+                press_setup(mut s, terminal.KEY_BACKSPACE, 0)
+                assert s.input == "$head$tail"
+                assert s.caret == head.len()
+            }
+        }
+    }
+}
+
 priv fn press_setup(mut s: TuiState, code: u32, mods: u8) {
     assert tui_key(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }) == KEY_REDRAW
 }
