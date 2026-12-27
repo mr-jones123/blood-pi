@@ -382,8 +382,10 @@ shows the working folder, model and thinking level. `auto` leaves reasoning to t
 `low`, `medium` and `high` send `reasoning_effort` (requires model support). Headless runs
 accept the same levels via `bpi run --thinking`.
 
-Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` or the wheel scroll, and
-`Ctrl-C` quits when there is no active selection. Type `/review`, `/security-audit` or `/test-audit`
+**Enter** sends the prompt. **Shift+Enter** or **Ctrl+J** adds a line on terminals that report
+those keys separately from Enter. **↑/↓** move between prompt lines or browse sent prompts at
+the boundaries; moving past the newest entry restores your draft. Use **PgUp/PgDn** or the wheel
+to scroll the transcript. **Ctrl-C** quits when there is no active selection. Type `/review`, `/security-audit` or `/test-audit`
 in the editor to launch sandboxed audit subagents from the TUI: each defaults to the current folder,
 or takes a path (`/review ./project`) or audit flags (`/security-audit --projects ../`), and streams
 its report into the transcript.
