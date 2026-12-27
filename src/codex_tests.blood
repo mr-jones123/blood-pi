@@ -79,3 +79,19 @@ test "codex non-2xx response fails with Status" {
         assert got == LlmError.Status { code: 401, body: "no token" }
     }
 }
+
+test "codex response.completed reports usage" {
+    let sse = ""
+    sse.push("data: ")
+    sse.push(r#"{"type":"response.output_text.delta","delta":"ok"}"#)
+    sse.push("\n\n")
+    sse.push("data: ")
+    sse.push(r#"{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":40,"input_tokens_details":{"cached_tokens":250}}}}"#)
+    sse.push("\n\n")
+    let req = ChatRequest { messages: [Message.User { text: "go" }], tools: [] }
+    provide { Transport.Replay(sse), Llm.Codex(CodexConfig { base_url: "http://localhost", access: "tok", account_id: "acct", model: "gpt-6.1-sol" }) } {
+        let m = Llm.complete(req, { _d => true })?
+        assert m.text == "ok"
+        assert m.usage.input == 750 && m.usage.output == 40 && m.usage.cache_read == 250
+    }
+}

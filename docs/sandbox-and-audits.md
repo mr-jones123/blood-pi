@@ -28,6 +28,11 @@ bpi security-audit --root ./project --out report.md
 bpi test-audit --projects /Users/xy/Programming/Self-Projects
 ```
 
+In the TUI, type `/review`, `/security-audit` or `/test-audit` in the editor and press Enter. They use
+the current session's provider, model, base URL and API key, default their root to the current folder,
+and accept an optional path (`/review ./project`) or audit flags (`/security-audit --projects ../ --out report.md`).
+The report streams into the transcript through the TUI worker.
+
 `review`, `security-audit` and `test-audit` share `AuditArgs` (`--root`, `--projects`, provider/model flags,
 `--max-turns`, `--timeout-s`, `--out`, `--keep`, `--list`). `--list` prints the discovered targets and exits without
 calling a model.
@@ -54,7 +59,8 @@ calling a model.
   socket; child environment snapshots preserve inherited variables and policy flags.
 - `src/repl_tests.blood`: a sandboxed interpreter writes inside its root and is refused an outside write.
 - `src/subagent_tests.blood`: project scanning, worktree creation/cleanup, non-git read-only policy, subagent command
-  report parsing and parallel result order. A local mock-provider run (`bpi review` and `bpi test-audit --projects`)
+  report parsing and parallel result order; a subagent that ends without a report (including a `max_turns` stop)
+  fails its result with the stop reason. A local mock-provider run (`bpi review` and `bpi test-audit --projects`)
   verified that subagent bash cannot write outside its worktree, leaves the original repo untouched, and cleans up
   its worktree.
 

@@ -188,7 +188,8 @@ stored as `blob_N` in that namespace and the transcript gets the handle text ins
 | `src/capi.blood` | `@export` C-ABI functions (`bpi_capi_version`, `bpi_tool_count`, `bpi_trimmed_len`) |
 | `src/oauth.blood` | `bpi login` OAuth: provider table, PKCE S256, authorize URL, loopback callback + state check, paste fallback, token bodies/parsing, 0600 token store, refresh/`ensure_access` |
 | `src/events.blood` | `Event` enum, `event_line` |
-| `src/session.blood` | `load_session`, `save_session` |
+| `src/session.blood` | `load_session`, `save_session`, title sidecar `load_session_title`/`save_session_title` |
+| `src/title.blood` | model-generated session titles: `title_prompt`, `clean_session_title`, `generate_session_title` |
 | `src/repl.blood` | `Repl` (python child, frames, `llm()`), `Lines` reader, layer `Tools.Console(repl, context_repl, names, caps)` |
 | `src/*_tests.blood` | tests beside the code they cover; `src/main_tests.blood` tests the CLI parse |
 | `docs/research/` | measurements and deviations (links below) |
@@ -288,7 +289,8 @@ timeouts. Grep tests use real temp directories because `bgrep` reads the real fi
 
 ## Sandbox and audit commands (see docs/sandbox-and-audits.md)
 
-`bpi review`, `bpi security-audit` and `bpi test-audit` run parallel `bpi run` subagents, each in its own disposable
+`bpi review`, `bpi security-audit` and `bpi test-audit` (and the TUI slash commands `/review`,
+`/security-audit`, `/test-audit`) run parallel `bpi run` subagents, each in its own disposable
 git worktree (or a read-only policy outside git) with one sandbox policy per subagent. Each target's shell commands
 run through `/usr/bin/sandbox-exec` with writes restricted to the worktree/temp/git metadata and network denied; the
 original project is untouched and worktrees are cleaned up after the run. `--projects DIR` audits every main git
@@ -368,7 +370,10 @@ shows the working folder, model and thinking level. `auto` leaves reasoning to t
 accept the same levels via `bpi run --thinking`.
 
 Keys: type to edit (`←`/`→`, backspace), `Enter` sends, `PgUp`/`PgDn` or the wheel scroll, and
-`Ctrl-C` quits when there is no active selection.
+`Ctrl-C` quits when there is no active selection. Type `/review`, `/security-audit` or `/test-audit`
+in the editor to launch sandboxed audit subagents from the TUI: each defaults to the current folder,
+or takes a path (`/review ./project`) or audit flags (`/security-audit --projects ../`), and streams
+its report into the transcript.
 
 How it runs: the TUI process never calls the model itself. A worker task takes prompts from a
 channel and spawns `bpi run --session <file> ... -p <prompt>` (the same binary, through

@@ -65,6 +65,7 @@ pub struct AuditResult {
 
 struct ParsedAudit {
     done: bool
+    stop: str
     text: str
     error: str
 }
@@ -244,6 +245,7 @@ priv fn parse_audit_events(stdout: str) -> ParsedAudit {
     let text = ""
     let final_text = ""
     let error = ""
+    let stop = ""
     let done = false
     for line in stdout.lines() {
         let trimmed = line.trim()
@@ -258,6 +260,8 @@ priv fn parse_audit_events(stdout: str) -> ParsedAudit {
                 } else if k == "done" {
                     done = true
                     final_text = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => text.clone() }
+                    let stop_opt: Option<str> = try { .Some(c.field("stop")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    if stop_opt is .Some(v) { stop = v }
                 } else if k == "error" {
                     error = try { c.field("message")?.as_str()? } catch { std.json.Bad { .. } => "subagent failed" }
                 }
@@ -266,7 +270,7 @@ priv fn parse_audit_events(stdout: str) -> ParsedAudit {
         }
     }
     let body = if final_text.len() > 0 { final_text } else { text }
-    ParsedAudit { done, text: body, error }
+    ParsedAudit { done, stop, text: body, error }
 }
 
 /// Runs one audit subagent in its sandbox: the child `bpi run` process is wrapped in the task's Seatbelt profile.
@@ -320,10 +324,18 @@ pub fn run_subagent_task(task: AuditTask) -> AuditResult needs { std.sys.Process
     if parsed.error.len() > 0 {
         return AuditResult { label: task.label.clone(), ok: false, text: "error: ${parsed.error}" }
     }
-    let body = if parsed.text.len() > 0 { parsed.text } else { out.stderr.trim().clone() }
-    let ok = status_ok && (parsed.done || body.len() > 0)
-    let text = if body.len() > 0 { body } else { "subagent produced no report" }
-    AuditResult { label: task.label.clone(), ok, text }
+    if parsed.text.len() == 0 {
+        let detail = if parsed.stop == "max_turns" {
+            "subagent stopped at max_turns without a report"
+        } else if out.stderr.trim().len() > 0 {
+            out.stderr.trim().clone()
+        } else {
+            "subagent produced no report"
+        }
+        return AuditResult { label: task.label.clone(), ok: false, text: detail }
+    }
+    let ok = status_ok
+    AuditResult { label: task.label.clone(), ok, text: parsed.text }
 }
 
 /// Runs audits over targets in parallel and returns their results in target order.

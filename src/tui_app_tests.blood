@@ -31,7 +31,8 @@ test "session layout uses rules, code panels and a two-line footer across palett
         assert app.row(25).contains("────────")
         assert app.row(27).contains("────────")
         assert app.row(28).contains("project")
-        assert app.row(29).contains("test-model • auto")
+        assert app.row(29).contains("test-model (auto)")
+        assert app.row(29).contains("↑0")
         assert app.ansi_str().contains("38;2;255;179;121")
         assert app.ansi_str().contains("38;2;255;135;170")
         assert app.ansi_str().contains("38;2;255;86;94")
@@ -179,7 +180,7 @@ test "setup isolates the prompt, switches models and moves selection to the foot
     app.draw { mut v => draw_tui(mut s, mut v) }
     assert !app.row(0).contains("other")
     assert app.row(22).contains("project")
-    assert app.row(23).contains("other • high")
+    assert app.row(23).contains("other (high)")
     press_setup(mut s, 'g', terminal.MOD_CTRL)
     press_setup(mut s, 'u', terminal.MOD_CTRL)
     press_setup(mut s, 'z', 0)
@@ -262,4 +263,75 @@ test "selected transcript text is highlighted while it is drawn" {
     app.draw { mut v => draw_tui(mut mut_s, mut v) }
     assert app.contains("hello")
     assert app.ansi_str().contains("48;2;255;85;85")
+}
+
+test "TUI slash audit commands parse with optional paths and flags" {
+    match parse_tui_audit("/review") {
+        .Some((kind, args)) => { assert kind == .Review; assert args == "" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/review ./project") {
+        .Some((kind, args)) => { assert kind == .Review; assert args == "./project" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/security-audit --projects /tmp/p --out report.md") {
+        .Some((kind, args)) => { assert kind == .Security; assert args == "--projects /tmp/p --out report.md" },
+        .None => assert false,
+    }
+    match parse_tui_audit("/test-audit --keep") {
+        .Some((kind, args)) => { assert kind == .Test; assert args == "--keep" },
+        .None => assert false,
+    }
+    assert parse_tui_audit("/reviewer") is .None
+    assert parse_tui_audit("normal prompt") is .None
+}
+
+test "a TUI audit command parses into a TuiTurn with the audit kind" {
+    let s = TuiState { rows: [], input: "/test-audit --keep", caret: 17, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    let code = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert code == KEY_SUBMIT
+    assert s.pending == "/test-audit --keep"
+    let parsed = parse_tui_audit(s.pending) ?? (.Review, "")
+    let (kind, args) = parsed
+    assert kind == .Test && args == "--keep"
+}
+
+test "footer stats format tokens, cache hit, cost and context like Pi" {
+    let s = TuiState {
+        rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "",
+        provider: "deepseek", settings: ChatSettings { model: "deepseek-flash" },
+        context_window: 1_000_000,
+    }
+    let _ = tui_apply(mut s, .Usage { input: 300_000, output: 100_000, cache_read: 500_000, cache_write: 0 })
+    assert s.usage_input == 300_000 && s.usage_output == 100_000 && s.usage_cache_read == 500_000
+    assert s.context_tokens == 900_000
+    assert s.context_window == 1_000_000
+    let stats = footer_stats(s)
+    assert stats == "↑300k ↓100k R500k CH62.5% $0.213 90.0%/1.0M" || stats == "↑300k ↓100k R500k CH62.5% $0.213 90.0%/1.0M"
+    assert format_token_count(2_800_000) == "2.8M"
+    assert format_token_count(711_000) == "711k"
+    assert format_token_count(370_000_000) == "370M"
+    assert format_window_count(1_000_000) == "1.0M"
+}
+
+test "title and usage events update the footer state" {
+    let s = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    let title = tui_event_msg(r#"{"type":"title","name":"Fix footer stats"}"#) ?? .Failed { message: "" }
+    match title {
+        .Title { name } => assert name == "Fix footer stats",
+        _ => assert false,
+    }
+    let _ = tui_apply(mut s, .Title { name: "Fix footer stats" })
+    assert s.session_name == "Fix footer stats"
+    let usage = tui_event_msg(r#"{"type":"usage","input":300000,"output":100000,"cache_read":500000,"cache_write":0}"#) ?? .Failed { message: "" }
+    match usage {
+        .Usage { input, output, cache_read, cache_write } => {
+            assert input == 300000 && output == 100000 && cache_read == 500000 && cache_write == 0
+        },
+        _ => assert false,
+    }
+    let app = tui.TestApp.new<TuiMsg>(100, 30)
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.row(28).contains("Fix footer stats")
+    assert app.row(29).contains("↑0")
 }

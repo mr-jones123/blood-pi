@@ -9,6 +9,8 @@ pub enum Event {
     Reasoning { delta: str }
     ToolCall { id: str, name: str, args: str }
     ToolResult { id: str, name: str, text: str, ok: bool }
+    Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 }
+    Title { name: str }
     Error { message: str }
     Done { turns: u64, text: str, stop: str }
 }

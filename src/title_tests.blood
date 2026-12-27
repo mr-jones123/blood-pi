@@ -1,0 +1,35 @@
+namespace blood_pi
+
+layer Llm.TitleFixture: Llm {
+    fn complete(move req: ChatRequest, on_delta: |Delta| -> bool) -> AssistantMessage fails { LlmError } {
+        AssistantMessage { text: r#"  "Fix footer stats."  "#, tool_calls: [] }
+    }
+}
+
+test "session titles are cleaned from model output" {
+    assert clean_session_title("  \"Fix footer stats.\"  ") == "Fix footer stats"
+    assert clean_session_title("Title: Add sandbox commands") == "Add sandbox commands"
+    assert clean_session_title("Session title: 'Short name'") == "Short name"
+    assert clean_session_title("\n\n  Line one  \nLine two") == "Line one"
+    assert clean_session_title("   ") == ""
+    let long = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    assert clean_session_title(long).len() <= 60
+}
+
+test "the title generator asks the model and returns the cleaned name" {
+    provide { Llm.TitleFixture } {
+        let name = generate_session_title("build a footer") ?? ""
+        assert name == "Fix footer stats"
+    }
+}
+
+test "session titles round-trip through the sidecar file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bpi-title")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let session = std.path.join(t.path(), "s.jsonl")
+        assert load_session_title(session) == ""
+        save_session_title(session, "Footer stats")
+        assert load_session_title(session) == "Footer stats"
+    }
+}

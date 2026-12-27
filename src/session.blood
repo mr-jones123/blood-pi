@@ -23,3 +23,26 @@ pub fn load_session(path: str) -> Vec<Message> needs { std.sys.Fs } fails { std.
     }
     messages
 }
+
+/// The sidecar file holding a session's model-generated name.
+pub fn session_title_path(session_path: str) -> str {
+    "${session_path}.title"
+}
+
+pub fn load_session_title(session_path: str) -> str needs { std.sys.Fs } {
+    if session_path.len() == 0 { return "" }
+    let path = session_title_path(session_path)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    text.trim().clone()
+}
+
+pub fn save_session_title(session_path: str, title: str) needs { std.sys.Fs } {
+    if session_path.len() == 0 || title.len() == 0 { return }
+    let path = session_title_path(session_path)
+    let _ = try { std.sys.write_text(path, title.clone())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

@@ -127,7 +127,7 @@ priv enum CxEv {
     Thinking { delta: str }
     Item { item_id: str, call_id: str, name: str }
     Args { item_id: str, delta: str }
-    Done
+    Done { usage: Usage }
     Err { message: str }
     Other
 }
@@ -150,7 +150,21 @@ priv fn parse_codex_event(data: str) -> CxEv fails { std.json.Bad } {
     if kind == "response.function_call_arguments.delta" {
         return CxEv.Args { item_id: c.field("item_id")?.as_str()?, delta: c.field("delta")?.as_str()? }
     }
-    if kind == "response.completed" { return CxEv.Done }
+    if kind == "response.completed" {
+        let usage = Usage {}
+        if c.get_field("response")? is .Some(r) {
+            if r.get_field("usage")? is .Some(u) {
+                let prompt_tokens: u64 = if u.get_field("input_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+                let output: u64 = if u.get_field("output_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+                let cache_read: u64 = if u.get_field("input_tokens_details")? is .Some(d) {
+                    if d.get_field("cached_tokens")? is .Some(v) { v.as_u64()? } else { 0 }
+                } else { 0 }
+                let input = if prompt_tokens > cache_read { prompt_tokens - cache_read } else { 0 }
+                usage = Usage { input, output, cache_read, cache_write: 0 }
+            }
+        }
+        return CxEv.Done { usage }
+    }
     if kind == "response.failed" || kind == "error" {
         let detail = "codex request failed"
         if c.get_field("response")? is .Some(r) {
@@ -193,7 +207,12 @@ pub fn on_codex_event(data: str, mut st: CxStream, mut a: Assembler, on_delta: |
             }
             cx_emit(Delta.ToolArgs { index: ti, args: delta }, mut a, on_delta)
         },
-        .Done => cx_emit(Delta.Done, mut a, on_delta),
+        .Done { usage } => {
+            let keep = usage.input + usage.output + usage.cache_read + usage.cache_write
+            let first = if keep > 0 { cx_emit(Delta.Usage(usage), mut a, on_delta) } else { true }
+            let second = cx_emit(Delta.Done, mut a, on_delta)
+            first && second
+        },
         .Err { message } => cx_emit(Delta.Error(message), mut a, on_delta),
         .Other => true,
     }
