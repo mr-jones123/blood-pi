@@ -79,6 +79,16 @@ pub struct TextPoint {
     byte: u64
 }
 
+pub struct DraftSnapshot {
+    pub text: str
+    pub caret: u64
+}
+
+pub struct HistoryBrowse {
+    pub saved: DraftSnapshot
+    pub index: u64
+}
+
 /// Everything the TUI draws from.
 pub struct TuiState {
     rows: Vec<TuiRow>
@@ -98,6 +108,8 @@ pub struct TuiState {
     models: Vec<str> = []
     pending: str
     pub files: Option<Vec<str>> = .None
+    browse: Option<HistoryBrowse> = .None
+    active_model: Option<str> = .None
     priv completion_index: u64 = 0
     priv completion_dismissed: bool = false
     select_anchor: Option<TextPoint> = .None
@@ -178,10 +190,10 @@ priv fn delete_before(s: str, at: u64) -> str {
     out
 }
 
-priv fn sanitize_paste(raw: str) -> str {
+priv fn sanitize_paste(raw: str, allow_newlines: bool) -> str {
     if terminal.has_term_hazard(raw) {
         let b = std.bytes.Bytes.with_capacity(raw.len())
-        terminal.push_sanitized(mut b, raw, false)
+        terminal.push_sanitized(mut b, raw, allow_newlines)
         std.bytes.Bytes.into_str_lossy(move b)
     } else {
         raw.clone()
@@ -189,15 +201,20 @@ priv fn sanitize_paste(raw: str) -> str {
 }
 
 pub fn tui_paste(mut s: TuiState, raw: str) -> u8 {
-    let clean = sanitize_paste(raw)
-    if clean.len() == 0 { return KEY_NONE }
-    s.completion_index = 0
-    s.completion_dismissed = false
     if s.setup is .Some(.Model) {
-        s.draft.model.push(clean)
+        let model = sanitize_paste(raw, false)
+        if model.len() == 0 { return KEY_NONE }
+        s.completion_index = 0
+        s.completion_dismissed = false
+        s.draft.model.push(model)
         return KEY_REDRAW
     }
     if s.setup.is_some() { return KEY_NONE }
+    let clean = sanitize_paste(raw, true)
+    if clean.len() == 0 { return KEY_NONE }
+    s.completion_index = 0
+    s.completion_dismissed = false
+    s.browse = .None
     s.input = insert_at(s.input, s.caret, clean)
     s.caret += clean.len()
     KEY_REDRAW
@@ -207,6 +224,178 @@ priv fn next_boundary(s: str, at: u64) -> u64 {
     let i = at + 1
     while i < s.len() && !s.is_char_boundary(i) { i += 1 }
     if i > s.len() { s.len() } else { i }
+}
+
+priv fn clamp_caret(text: str, caret: u64) -> u64 {
+    let at = if caret > text.len() { text.len() } else { caret }
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+priv fn line_start_of(text: str, at: u64) -> u64 {
+    let i = if at > text.len() { text.len() } else { at }
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end_of(text: str, at: u64) -> u64 {
+    let i = if at > text.len() { text.len() } else { at }
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn line_count(text: str) -> u64 {
+    let count: u64 = 1
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn line_index_of(text: str, at: u64) -> u64 {
+    let index: u64 = 0
+    let i: u64 = 0
+    let limit = if at > text.len() { text.len() } else { at }
+    while i < limit {
+        if text.byte(i) == '\n' { index += 1 }
+        i += 1
+    }
+    index
+}
+
+priv fn editor_line_at(text: str, index: u64) -> (u64, u64) {
+    let current: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            if current == index { return (start, i) }
+            current += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    (start, text.len())
+}
+
+priv fn cell_width(segment: str, from: u64, to: u64) -> u64 {
+    if to <= from { return 0 }
+    ui.tokens.str_width_range_with(segment, from, to, ui.tokens.WidthMethod.Unicode, 0)
+}
+
+priv fn cluster_end(segment: str, at: u64) -> u64 {
+    if at >= segment.len() { return segment.len() }
+    let cluster = std.text.cluster_bounded(segment, at, segment.len())
+    if cluster.end > at { cluster.end } else { next_boundary(segment, at) }
+}
+
+priv fn column_of(text: str, start: u64, at: u64) -> u64 {
+    if at <= start { return 0 }
+    ui.tokens.str_width_range_with(text, start, at, ui.tokens.WidthMethod.Unicode, 0)
+}
+
+priv fn offset_at_column(text: str, start: u64, end: u64, col: u64) -> u64 {
+    if start >= end { return start }
+    let segment = text[start..end]
+    start + byte_at_col(segment, col)
+}
+
+priv fn insert_newline(mut s: TuiState) -> u8 {
+    s.browse = .None
+    s.input = insert_at(s.input, s.caret, "\n")
+    s.caret += 1
+    KEY_REDRAW
+}
+
+priv fn move_vertical_caret(mut s: TuiState, up: bool) -> bool {
+    let at = clamp_caret(s.input, s.caret)
+    let start = line_start_of(s.input, at)
+    let end = line_end_of(s.input, at)
+    let col = column_of(s.input, start, at)
+    if up {
+        if start == 0 { return false }
+        let prev_end = start - 1
+        let prev_start = line_start_of(s.input, prev_end)
+        let target = offset_at_column(s.input, prev_start, prev_end, col)
+        s.caret = target
+        return true
+    }
+    if end >= s.input.len() { return false }
+    let next_start = end + 1
+    let next_end = line_end_of(s.input, next_start)
+    let target = offset_at_column(s.input, next_start, next_end, col)
+    s.caret = target
+    true
+}
+
+priv fn sent_count(rows: Vec<TuiRow>) -> u64 {
+    let count: u64 = 0
+    for row in rows {
+        if row.kind == 0 { count += 1 }
+    }
+    count
+}
+
+priv fn sent_at(rows: Vec<TuiRow>, index: u64) -> str {
+    let seen: u64 = 0
+    for row in rows {
+        if row.kind == 0 {
+            if seen == index { return row.text.clone() }
+            seen += 1
+        }
+    }
+    ""
+}
+
+priv fn history_up(mut s: TuiState) -> bool {
+    let count = sent_count(s.rows)
+    if count == 0 { return false }
+    if s.browse is .Some(state) {
+        let index = state.index
+        let saved_text = state.saved.text.clone()
+        let saved_caret = state.saved.caret
+        if index == 0 { return false }
+        let next = index - 1
+        s.browse = .Some(HistoryBrowse {
+            saved: DraftSnapshot { text: saved_text, caret: saved_caret },
+            index: next,
+        })
+        s.input = sent_at(s.rows, next)
+        s.caret = s.input.len()
+        return true
+    }
+    let last = count - 1
+    let saved = DraftSnapshot { text: s.input.clone(), caret: s.caret }
+    s.browse = .Some(HistoryBrowse { saved, index: last })
+    s.input = sent_at(s.rows, last)
+    s.caret = s.input.len()
+    true
+}
+
+priv fn history_down(mut s: TuiState) -> bool {
+    let count = sent_count(s.rows)
+    if s.browse is .Some(state) {
+        let index = state.index
+        let saved_text = state.saved.text.clone()
+        let saved_caret = state.saved.caret
+        if index + 1 < count {
+            let next = index + 1
+            s.browse = .Some(HistoryBrowse {
+                saved: DraftSnapshot { text: saved_text, caret: saved_caret },
+                index: next,
+            })
+            s.input = sent_at(s.rows, next)
+            s.caret = s.input.len()
+            return true
+        }
+        s.browse = .None
+        s.input = saved_text
+        s.caret = saved_caret
+        return true
+    }
+    false
 }
 
 /// Appends to the last row when it is the same kind, so streamed deltas gather in one row.
@@ -255,10 +444,11 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
             s.usage_cache_read += cache_read
             s.usage_cache_write += cache_write
             s.context_tokens = input + cache_read + cache_write + output
-            let price = pricing_of(s.provider.clone(), s.settings.model.clone())
+            let model = if s.active_model is .Some(active) { active.clone() } else { s.settings.model.clone() }
+            let price = pricing_of(s.provider, model)
             s.usage_cost += (input.to_f64() * price.input + output.to_f64() * price.output + cache_read.to_f64() * price.cache_read + cache_write.to_f64() * price.cache_write) / 1_000_000.0
-            let window = caps_of(s.provider.clone(), s.settings.model.clone()).context_window
-            if window > 0 { s.context_window = window }
+            let window = caps_of(s.provider, model).context_window
+            s.context_window = window
             .Redraw
         }
         .Title { name } => {
@@ -267,6 +457,7 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
         }
         .Done { text, turns, stop } => {
             s.busy = false
+            s.active_model = .None
             s.turns = turns
             s.status = if stop == "done" { "done · ${turns} turns" } else { "${stop} · ${turns} turns" }
             if text.len() > 0 && s.rows.len() == 0 { append_row(mut s, 1, text) }
@@ -274,6 +465,7 @@ pub fn tui_apply(mut s: TuiState, move msg: TuiMsg) -> tui.Action {
         }
         .Failed { message } => {
             s.busy = false
+            s.active_model = .None
             s.status = "error"
             append_row(mut s, 5, message)
             .Redraw
@@ -294,7 +486,7 @@ priv fn setup_key(mut s: TuiState, code: u32) -> u8 {
         if model.is_empty() || model.starts_with("-") { return KEY_NONE }
         let window = caps_of(s.provider, model).context_window
         s.settings = ChatSettings { model: model.clone(), effort: s.draft.effort }
-        s.context_window = window
+        if s.active_model.is_none() { s.context_window = window }
         s.setup = .None
     } else if code == terminal.KEY_TAB || code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         s.setup = if s.setup is .Some(.Model) { .Some(.Thinking) } else { .Some(.Model) }
@@ -339,6 +531,7 @@ pub fn tui_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     let (text, caret) = completion_insert(s.input, menu.query, item.value)
                     s.input = text
                     s.caret = caret
+                    s.browse = .None
                     s.completion_index = 0
                     return KEY_REDRAW
                 }
@@ -383,8 +576,14 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                         return KEY_REDRAW
                     }
                     if s.setup.is_none() {
-                        s.input = s.input[s.caret..s.input.len()].clone()
-                        s.caret = 0
+                        let start = line_start_of(s.input, s.caret)
+                        if start != s.caret {
+                            let text = s.input[0..start].clone()
+                            text.push(s.input[s.caret..s.input.len()].clone())
+                            s.input = text
+                            s.caret = start
+                            s.browse = .None
+                        }
                         return KEY_REDRAW
                     }
                     return KEY_NONE
@@ -393,9 +592,16 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     if code == 'a' { s.caret = 0; return KEY_REDRAW }
                     if code == 'e' { s.caret = s.input.len(); return KEY_REDRAW }
                     if code == 'k' {
-                        s.input = s.input[0..s.caret].clone()
+                        let end = line_end_of(s.input, s.caret)
+                        if end != s.caret {
+                            let text = s.input[0..s.caret].clone()
+                            text.push(s.input[end..s.input.len()].clone())
+                            s.input = text
+                            s.browse = .None
+                        }
                         return KEY_REDRAW
                     }
+                    if code == 'j' || code == 'J' || code == 10 { return insert_newline(mut s) }
                 }
                 return KEY_NONE
             }
@@ -409,6 +615,10 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 }
                 return KEY_NONE
             }
+            if code == 10 {
+                if mods == 0 || (mods & terminal.MOD_CTRL) != 0 { return insert_newline(mut s) }
+                return KEY_NONE
+            }
             if code == terminal.KEY_HOME { s.caret = 0; return KEY_REDRAW }
             if code == terminal.KEY_END { s.caret = s.input.len(); return KEY_REDRAW }
             if code == terminal.KEY_DELETE {
@@ -416,16 +626,20 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     let end = next_boundary(s.input, s.caret)
                     let out = s.input[0..s.caret].clone()
                     out.push(s.input[end..s.input.len()].clone())
+                    s.browse = .None
                     s.input = out
                     return KEY_REDRAW
                 }
                 return KEY_NONE
             }
             if code == terminal.KEY_ENTER {
+                if mods == terminal.MOD_SHIFT { return insert_newline(mut s) }
+                if mods != 0 { return KEY_NONE }
                 let text = s.input.trim()
                 if slash_command(text) is .Some((.Settings, _)) {
                     s.input = ""
                     s.caret = 0
+                    s.browse = .None
                     open_settings(mut s)
                     return KEY_REDRAW
                 }
@@ -433,12 +647,14 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 s.pending = text
                 s.input = ""
                 s.caret = 0
+                s.browse = .None
                 s.select_anchor = .None
                 s.select_focus = .None
                 s.selecting = false
                 s.busy = true
                 s.status = "thinking"
                 s.scroll = 0
+                s.active_model = .Some(s.settings.model.clone())
                 s.rows.push(TuiRow { kind: 0, text: s.pending.clone() })
                 return KEY_SUBMIT
             }
@@ -447,6 +663,7 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                     let caret = s.input.floor_char_boundary(s.caret - 1)
                     s.input = delete_before(s.input, s.caret)
                     s.caret = caret
+                    s.browse = .None
                     return KEY_REDRAW
                 }
                 return KEY_NONE
@@ -457,6 +674,7 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
             }
             if code == terminal.KEY_RIGHT {
                 if s.rows.is_empty() && s.input.is_empty() {
+                    s.browse = .None
                     s.input = "Explain this project"
                     s.caret = s.input.len()
                     return KEY_REDRAW
@@ -464,16 +682,27 @@ priv fn editor_key(mut s: TuiState, ev: terminal.Event) -> u8 {
                 if s.caret < s.input.len() { s.caret = next_boundary(s.input, s.caret) }
                 return KEY_REDRAW
             }
-            if code == terminal.KEY_PAGE_UP || code == terminal.KEY_UP {
+            if code == terminal.KEY_UP {
+                if mods != 0 { return KEY_NONE }
+                if !move_vertical_caret(mut s, true) { let _ = history_up(mut s) }
+                return KEY_REDRAW
+            }
+            if code == terminal.KEY_DOWN {
+                if mods != 0 { return KEY_NONE }
+                if !move_vertical_caret(mut s, false) { let _ = history_down(mut s) }
+                return KEY_REDRAW
+            }
+            if code == terminal.KEY_PAGE_UP {
                 s.scroll += 5
                 return KEY_REDRAW
             }
-            if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_DOWN {
+            if code == terminal.KEY_PAGE_DOWN {
                 if s.scroll > 5 { s.scroll -= 5 } else { s.scroll = 0 }
                 return KEY_REDRAW
             }
             if code >= 32 && code != 127 && mods == 0 {
                 let ch = std.text.from_scalar(code)
+                s.browse = .None
                 s.input = insert_at(s.input, s.caret, ch)
                 s.caret += ch.len()
                 return KEY_REDRAW
@@ -790,12 +1019,13 @@ pub fn tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8], sink: std.sync.S
     if code == KEY_SUBMIT {
         let text = s.pending.clone()
         let parsed = parse_tui_audit(text)
+        let model = if s.active_model is .Some(active) { active.clone() } else { s.settings.model.clone() }
         let prompt = match parsed {
             .Some(pair) => {
                 let (kind, args) = pair
-                TuiTurn { prompt: text, model: s.settings.model.clone(), thinking: thinking(s.settings.effort), audit: .Some(kind), audit_args: args }
+                TuiTurn { prompt: text, model, thinking: thinking(s.settings.effort), audit: .Some(kind), audit_args: args }
             },
-            .None => TuiTurn { prompt: text, model: s.settings.model.clone(), thinking: thinking(s.settings.effort) },
+            .None => TuiTurn { prompt: text, model, thinking: thinking(s.settings.effort) },
         }
         s.pending = ""
         let _ = std.sync.Sink.send(sink, move prompt)
@@ -1086,14 +1316,127 @@ priv fn draw_setup(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64) {
     v.text(keys, tui.TextOptions { foreground: p.dim })
 }
 
-priv fn editor(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64) {
-    let before = ui.tokens.fit(s.input[0..s.caret].clone(), w - 4, .Left)
-    let end = if s.caret == s.input.len() { s.caret } else { next_boundary(s.input, s.caret) }
-    v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), clip: true }) { mut v =>
-        v.text_untrusted(before, tui.TextOptions { foreground: p.text })
-        let cursor = if end == s.caret { " " } else { s.input[s.caret..end].clone() }
-        v.text_untrusted(cursor, tui.TextOptions { background: p.accent, foreground: p.bg })
-        v.text_untrusted(s.input[end..s.input.len()], tui.TextOptions { foreground: p.text })
+priv const MAX_INPUT_ROWS: u64 = 6
+
+priv fn editor_max_rows(height: u64, suggestions: u64) -> u64 {
+    let reserved = 5 + suggestions
+    let cap = if height > reserved { height - reserved } else { 1 }
+    let bounded = if cap > MAX_INPUT_ROWS { MAX_INPUT_ROWS } else { cap }
+    if bounded < 1 { 1 } else { bounded }
+}
+
+priv fn editor_row_count(text: str, max_rows: u64) -> u64 {
+    let lines = line_count(text)
+    let limit = if max_rows < 1 { 1 } else { max_rows }
+    if lines < limit { lines } else { limit }
+}
+
+priv fn editor_first_line(caret_line: u64, rows: u64) -> u64 {
+    if rows == 0 { return 0 }
+    if caret_line + 1 > rows { caret_line + 1 - rows } else { 0 }
+}
+
+priv fn line_prefix(segment: str, inner: u64) -> u64 {
+    if inner == 0 { return 0 }
+    let end: u64 = 0
+    let used: u64 = 0
+    while end < segment.len() {
+        let next = cluster_end(segment, end)
+        if next <= end { break }
+        let width = cell_width(segment, end, next)
+        if used + width > inner { break }
+        used += width
+        end = next
+    }
+    end
+}
+
+priv fn editor_window(segment: str, caret: u64, inner: u64) -> (u64, u64) {
+    let limit = if inner < 1 { 1 } else { inner }
+    let len = segment.len()
+    let at = if caret > len { len } else { caret }
+    let cursor_end = if at >= len { at } else { cluster_end(segment, at) }
+    let cursor_w = if cursor_end > at {
+        let width = cell_width(segment, at, cursor_end)
+        if width > 1 { width } else { 1 }
+    } else {
+        1
+    }
+    let caret_col = if at == 0 { 0 } else { cell_width(segment, 0, at) }
+    let total_w = if len == 0 { 0 } else { cell_width(segment, 0, len) }
+    let needed = if caret_col + cursor_w > total_w { caret_col + cursor_w } else { total_w }
+    if needed <= limit { return (0, len) }
+    let max_start = needed - limit
+    let mut_start_col = if caret_col > limit / 2 { caret_col - limit / 2 } else { 0 }
+    if mut_start_col > max_start { mut_start_col = max_start }
+    if mut_start_col + limit < caret_col + cursor_w { mut_start_col = caret_col + cursor_w - limit }
+    let mut_start = byte_at_col(segment, mut_start_col)
+    while mut_start < at {
+        let used = cell_width(segment, mut_start, at) + cursor_w
+        if used <= limit { break }
+        let next = cluster_end(segment, mut_start)
+        if next >= at {
+            mut_start = at
+            break
+        }
+        if next <= mut_start { break }
+        mut_start = next
+    }
+    let mut_end = mut_start
+    let used: u64 = 0
+    while mut_end < len {
+        let next = cluster_end(segment, mut_end)
+        if next <= mut_end { break }
+        let width = cell_width(segment, mut_end, next)
+        if used + width > limit { break }
+        used += width
+        mut_end = next
+    }
+    if mut_end < at { mut_end = at }
+    if mut_end < cursor_end { mut_end = cursor_end }
+    (mut_start, mut_end)
+}
+
+priv fn editor(s: TuiState, mut v: tui.View<TuiMsg>, p: Palette, w: u64, rows: u64) {
+    let inner = if w > 4 { w - 4 } else { 1 }
+    let at = clamp_caret(s.input, s.caret)
+    let caret_line = line_index_of(s.input, at)
+    let total = line_count(s.input)
+    let first = editor_first_line(caret_line, rows)
+    let last = if first + rows < total { first + rows } else { total }
+    let normal = tui.TextOptions { foreground: p.text }
+    for index in first..last {
+        let (line_start, line_end) = editor_line_at(s.input, index)
+        let segment = s.input[line_start..line_end]
+        if index == caret_line {
+            let rel = if at < line_start { 0 } else if at > line_end { line_end - line_start } else { at - line_start }
+            let (show_start, show_end) = editor_window(segment, rel, inner)
+            let cursor_end = if rel >= segment.len() { rel } else { cluster_end(segment, rel) }
+            let cursor_stop = if cursor_end > show_end { show_end } else { cursor_end }
+            v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), clip: true }) { mut v =>
+                let before_end = if rel > show_end { show_end } else { rel }
+                if show_start < before_end {
+                    v.text_untrusted(segment[show_start..before_end], normal)
+                }
+                if rel >= show_start && rel <= show_end {
+                    if cursor_stop > rel {
+                        v.text_untrusted(segment[rel..cursor_stop], tui.TextOptions { background: p.accent, foreground: p.bg })
+                        if cursor_stop < show_end {
+                            v.text_untrusted(segment[cursor_stop..show_end], normal)
+                        }
+                    } else {
+                        v.text_untrusted(" ", tui.TextOptions { background: p.accent, foreground: p.bg })
+                    }
+                }
+            }
+        } else {
+            let show_end = line_prefix(segment, inner)
+            v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), clip: true }) { mut v =>
+                if show_end > 0 {
+                    v.text_untrusted(segment[0..show_end], normal)
+                }
+            }
+        }
     }
 }
 
@@ -1165,7 +1508,8 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
     }
     let setup = s.setup.is_some()
     let suggestions = if completion_menu(s) is .Some(menu) { menu.items } else { [] }
-    let body = h - (if setup { 8 } else { 5 + suggestions.len() })
+    let input_rows = if setup { 1 } else { editor_row_count(s.input, editor_max_rows(h, suggestions.len())) }
+    let body = h - (if setup { 8 } else { 4 + suggestions.len() + input_rows })
     s.view_w = w
     s.view_body = body
     let rule = ""
@@ -1189,7 +1533,7 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
         if setup {
             draw_setup(s, mut v, p, w)
         } else {
-            editor(s, mut v, p, w)
+            editor(s, mut v, p, w, input_rows)
             for i in 0..suggestions.len() {
                 let item = suggestions[i]
                 let selected = i == s.completion_index % suggestions.len()

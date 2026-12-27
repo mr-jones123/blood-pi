@@ -315,8 +315,12 @@ test "ctrl+u deletes from the caret to the start of the prompt" {
 test "paste sanitizes and inserts at the caret" {
     let s = TuiState { rows: [], input: "hi", caret: 1, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
     assert tui_paste(mut s, "X\nY") == KEY_REDRAW
-    assert s.input == "hX Yi"
+    assert s.input == "hX\nYi"
     assert s.caret == 4
+    let t = TuiState { rows: [], input: "", caret: 0, busy: false, status: "ready", turns: 0, style: 1, scroll: 0, pending: "" }
+    assert tui_paste(mut t, "a\u{1b}[31mred\r\nb") == KEY_REDRAW
+    assert t.input == "ared\nb"
+    assert t.caret == t.input.len()
 }
 
 test "ctrl+u clears to line start, ctrl+k to line end, home and end move the caret" {
@@ -432,4 +436,227 @@ test "title and usage events update the footer state" {
     app.draw { mut v => draw_tui(mut s, mut v) }
     assert app.row(28).contains("Fix footer stats")
     assert app.row(29).contains("↑0")
+}
+
+test "shift+enter and ctrl+j insert newlines without submitting" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    press_setup(mut s, 'a', 0)
+    press_setup(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+    assert s.input == "a\n" && s.caret == 2
+    assert !s.busy && s.pending.is_empty() && s.rows.len() == 0
+    press_setup(mut s, 'b', 0)
+    press_setup(mut s, 'j', terminal.MOD_CTRL)
+    assert s.input == "a\nb\n" && s.caret == 4
+    press_setup(mut s, 'c', 0)
+    assert tui_key(mut s, terminal.Event.Key { code: 10, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) == KEY_REDRAW
+    assert s.input == "a\nb\nc\n" && s.caret == 6
+    assert !s.busy && s.pending.is_empty() && s.rows.len() == 0
+    let code = tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert code == KEY_SUBMIT
+    assert s.pending == "a\nb\nc"
+    assert s.rows.len() == 1 && s.rows[0].text == "a\nb\nc"
+    assert s.active_model is .Some("test-model")
+}
+
+test "multiline up and down move by UTF-8 display column and clamp safely" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.input = "é中x\nabcdef\n終yz"
+    s.caret = "é中".len()
+    assert s.caret == 5
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.caret == 10
+    assert s.input.is_char_boundary(s.caret)
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.caret == 18
+    assert s.input.is_char_boundary(s.caret)
+    assert s.input[s.caret..s.caret + 1] == "z"
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.caret == 10
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.caret == 5
+    s.caret = 13
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.caret == 6
+    assert s.input.is_char_boundary(s.caret)
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.caret == 11
+}
+
+test "up and down recall sent prompts and restore unsent draft and caret" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.input = "first"
+    s.caret = s.input.len()
+    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    let _ = tui_apply(mut s, .Done { text: "", turns: 1, stop: "done" })
+    s.input = "second"
+    s.caret = s.input.len()
+    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    let _ = tui_apply(mut s, .Done { text: "", turns: 2, stop: "done" })
+    s.input = "keep me"
+    s.caret = 3
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "second" && s.caret == 6
+    if s.browse is .Some(state) {
+        assert state.index == 1
+        assert state.saved.text == "keep me" && state.saved.caret == 3
+    } else { assert false }
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "first" && s.caret == 5
+    if s.browse is .Some(state) {
+        assert state.index == 0
+        assert state.saved.text == "keep me" && state.saved.caret == 3
+    } else { assert false }
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "first"
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "second" && s.caret == 6
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "keep me" && s.caret == 3
+    assert s.browse is .None
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "keep me" && s.caret == 3
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "second"
+    press_setup(mut s, 'x', 0)
+    assert s.input == "secondx" && s.caret == 7
+    assert s.browse is .None
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "second"
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "secondx" && s.caret == 7
+    assert s.browse is .None
+}
+
+test "up and down cross a recalled multiline prompt only at line boundaries" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.input = "one\ntwo"
+    s.caret = s.input.len()
+    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    let _ = tui_apply(mut s, .Done { text: "", turns: 1, stop: "done" })
+    s.input = "draft\nunsent"
+    s.caret = 3
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "one\ntwo" && s.caret == 7
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "one\ntwo" && s.caret == 3
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.input == "one\ntwo" && s.caret == 3
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "one\ntwo" && s.caret == 7
+    press_setup(mut s, terminal.KEY_DOWN, 0)
+    assert s.input == "draft\nunsent" && s.caret == 3
+    assert s.browse is .None
+}
+
+test "page up and page down scroll the transcript while arrows edit the prompt" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.input = "line one\nline two"
+    s.caret = s.input.len()
+    press_setup(mut s, terminal.KEY_PAGE_UP, 0)
+    assert s.scroll == 5
+    press_setup(mut s, terminal.KEY_PAGE_UP, 0)
+    assert s.scroll == 10
+    assert s.input == "line one\nline two" && s.caret == s.input.len()
+    press_setup(mut s, terminal.KEY_PAGE_DOWN, 0)
+    assert s.scroll == 5
+    press_setup(mut s, terminal.KEY_PAGE_DOWN, 0)
+    assert s.scroll == 0
+    press_setup(mut s, terminal.KEY_PAGE_DOWN, 0)
+    assert s.scroll == 0
+    press_setup(mut s, terminal.KEY_UP, 0)
+    assert s.scroll == 0
+}
+
+test "multiline editor grows to a bounded viewport and keeps the caret line visible" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    let app = tui.TestApp.new<TuiMsg>(48, 20)
+    s.input = "one\ntwo\nthree"
+    s.caret = "one\ntw".len()
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.contains("one") && app.contains("two") && app.contains("three")
+    assert editor_row_count(s.input, 6) == 3
+    assert s.view_body == 20 - (4 + 3)
+    assert app.row(19).contains("test-model")
+    s.input = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9"
+    s.caret = s.input.len()
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert editor_row_count(s.input, 6) == 6
+    assert s.view_body == 20 - (4 + 6)
+    assert app.contains("l9") && !app.contains("l0")
+    assert editor_max_rows(9, 0) == 4
+    app.resize(40, 9)
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.contains("l9") && !app.contains("l5")
+}
+
+test "long prompt lines clip horizontally around the caret" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.input = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+    s.caret = s.input.len()
+    let app = tui.TestApp.new<TuiMsg>(30, 12)
+    app.draw { mut v => draw_tui(mut s, mut v) }
+    assert app.contains("ABCD")
+    assert !app.contains("abcdef")
+}
+
+test "usage cost and context use the submitted model after settings change" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    s.provider = "deepseek"
+    s.settings = ChatSettings { model: "deepseek-flash", effort: 0 }
+    s.models = ["deepseek-flash", "deepseek-v4-pro"]
+    s.context_window = 1_000_000
+    s.input = "hello"
+    s.caret = s.input.len()
+    assert tui_key(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }) == KEY_SUBMIT
+    assert s.active_model is .Some("deepseek-flash")
+    press_setup(mut s, 'g', terminal.MOD_CTRL)
+    s.draft.model = "deepseek-v4-pro"
+    press_setup(mut s, terminal.KEY_ENTER, 0)
+    assert s.setup.is_none()
+    assert s.settings.model == "deepseek-v4-pro"
+    assert s.context_window == 1_000_000
+    s.context_window = 0
+    let _ = tui_apply(mut s, .Usage { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 })
+    assert s.context_window == 1_000_000
+    assert s.context_tokens == 2_000_000
+    let stats = footer_stats(s)
+    assert stats.contains("$1.500")
+    assert stats.contains("200.0%/1.0M")
+    let _ = tui_apply(mut s, .Usage { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0 })
+    assert footer_stats(s).contains("$1.800")
+}
+
+test "pasting preserves prompt newlines while model setup stays single-line" {
+    let s = tui_test_state(1)
+    s.rows.clear()
+    assert tui_paste(mut s, "one\r\ntwo\u{1b}[31m three") == KEY_REDRAW
+    assert s.input == "one\ntwo three"
+    assert s.caret == s.input.len()
+    press_setup(mut s, 'g', terminal.MOD_CTRL)
+    press_setup(mut s, 'u', terminal.MOD_CTRL)
+    assert s.draft.model == ""
+    assert tui_paste(mut s, "model\nname") == KEY_REDRAW
+    assert s.draft.model == "model name"
+    assert !s.draft.model.contains("\n")
+}
+
+test "ctrl+u and ctrl+k preserve other prompt lines" {
+    let s = tui_test_state(1)
+    s.input = "first\nleftRight\nlast"
+    s.caret = "first\nleft".len()
+    press_setup(mut s, 'u', terminal.MOD_CTRL)
+    assert s.input == "first\nRight\nlast"
+    assert s.caret == "first\n".len()
+    press_setup(mut s, 'k', terminal.MOD_CTRL)
+    assert s.input == "first\n\nlast"
+    press_setup(mut s, 'k', terminal.MOD_CTRL)
+    assert s.input == "first\n\nlast"
 }
