@@ -163,7 +163,7 @@ pub fn prepare_audit_task(kind: AuditKind, target: str, cfg: AuditConfig, seq: u
     let repo_raw = git_output(original, ["rev-parse", "--show-toplevel"]) ?? ""
     let repo = if repo_raw.len() > 0 { abs_path(repo_raw) } else { "" }
     if repo.len() > 0 {
-        let base = "/private/tmp/bpi-subagent-${std.sys.Process.pid()}-${seq}"
+        let base = std.path.join(std.sys.temp_dir(), "bpi-subagent-${std.sys.Process.pid()}-${seq}")
         let made = try { std.sys.Fs.make_dir_all(base)?; true } catch { std.sys.IoError { .. } => false }
         if made {
             let worktree = std.path.join(base, "work")
