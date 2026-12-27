@@ -2,7 +2,7 @@ namespace blood_pi
 
 /// bpi: a headless coding-agent harness in one binary.
 @derive(cli.Command)
-@cli.Command(name: "bpi", about: "A coding-agent harness; bare bpi opens the TUI", version: "0.2.1")
+@cli.Command(name: "bpi", about: "A coding-agent harness; bare bpi opens the TUI", version: "0.3.0")
 pub enum Command {
     /// Run one prompt through the loop and print one JSON event per line
     Run(RunArgs),
